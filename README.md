@@ -140,7 +140,9 @@ Ausgeblendete Objekte erscheinen normal in der Liste und werden bei
 Miniaturansichten werden durch einen Platzhalter ersetzt. Die große Vorschau
 zeigt sie erst nach einem Klick auf „Ausgeblendetes Objekt anzeigen“. Ist der
 Status ausgeblendeter Objekte nicht lesbar, wird der Geräteimport zum Schutz
-vor einer unvollständigen Kennzeichnung gestoppt.
+vor einer unvollständigen Kennzeichnung gestoppt. Nach drei nacheinander
+eingeblendeten ausgeblendeten Objekten fragt die Vorschau, ob weitere bis zum
+Schließen des Vorschaufensters automatisch angezeigt werden sollen.
 
 Die App erstellt kein Gerätebackup. Eine automatische Erkennung oder ein
 separater Bereich für auf dem iPhone gelöschte Objekte ist nicht vorhanden.

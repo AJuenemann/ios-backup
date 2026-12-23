@@ -30,6 +30,11 @@ class PreviewDialog(Adw.Dialog):
         self.win = win
         self.assets = assets
         self.index = next((i for i, a in enumerate(assets) if a.key == current.key), 0)
+        self._hidden_reveal_streak = []
+        self._hidden_reveal_prompted = False
+        self._show_hidden_automatically = False
+        self._current_hidden_revealed = False
+        self._auto_reveal_dialog = None
         w = win.get_width() or 1200
         h = win.get_height() or 800
         self.set_content_width(int(w * 0.88))
@@ -119,6 +124,10 @@ class PreviewDialog(Adw.Dialog):
     def step(self, delta):
         new = self.index + delta
         if 0 <= new < len(self.assets):
+            if (self.asset.extra.get("hidden")
+                    and not self._current_hidden_revealed
+                    and not self._show_hidden_automatically):
+                self._hidden_reveal_streak.clear()
             self.index = new
             self.show_current()
 
@@ -144,20 +153,62 @@ class PreviewDialog(Adw.Dialog):
         self._update_favorite_button()
 
         hidden = bool(a.extra.get("hidden"))
+        self._current_hidden_revealed = hidden and self._show_hidden_automatically
+        if not hidden:
+            self._hidden_reveal_streak.clear()
+        revealed = not hidden or self._show_hidden_automatically
         self.picture.set_paintable(None)
-        self.hidden_reveal_btn.set_visible(hidden)
-        self.live_btn.set_visible(not hidden and a.kind == "live" and can_play_video())
-        self.ext_btn.set_visible(not hidden)
+        self.hidden_reveal_btn.set_visible(hidden and not self._show_hidden_automatically)
+        self.live_btn.set_visible(revealed and a.kind == "live" and can_play_video())
+        self.ext_btn.set_visible(revealed)
         self.spinner.set_visible(False)
-        if hidden:
+        if hidden and not self._show_hidden_automatically:
             return
         self._load_current_preview()
 
     def _reveal_hidden(self, _button):
+        if not self.asset.extra.get("hidden") or self._current_hidden_revealed:
+            return
+        self._current_hidden_revealed = True
+        should_ask = False
+        if not self._hidden_reveal_prompted:
+            if self.asset.key in self._hidden_reveal_streak:
+                self._hidden_reveal_streak = [self.asset.key]
+            else:
+                self._hidden_reveal_streak.append(self.asset.key)
+            should_ask = len(self._hidden_reveal_streak) >= 3
         self.hidden_reveal_btn.set_visible(False)
         self.ext_btn.set_visible(True)
         self.live_btn.set_visible(self.asset.kind == "live" and can_play_video())
         self._load_current_preview()
+        if should_ask:
+            self._ask_auto_reveal_hidden()
+
+    def _ask_auto_reveal_hidden(self):
+        self._hidden_reveal_prompted = True
+        self._hidden_reveal_streak.clear()
+        dialog = Adw.AlertDialog(
+            heading="Ausgeblendete Objekte automatisch anzeigen?",
+            body=(
+                "Du hast drei ausgeblendete Objekte hintereinander eingeblendet. "
+                "Sollen weitere ausgeblendete Objekte in dieser Vorschau ohne Nachfrage "
+                "angezeigt werden? Das gilt nur bis zum Schließen der Vorschau."
+            ),
+        )
+        dialog.add_response("no", "Nein, einzeln anzeigen")
+        dialog.add_response("yes", "Ja, automatisch anzeigen")
+        dialog.set_response_appearance("yes", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("no")
+        dialog.set_close_response("no")
+        dialog.connect("response", self._on_auto_reveal_response)
+        self._auto_reveal_dialog = dialog
+        dialog.present(self)
+
+    def _on_auto_reveal_response(self, _dialog, response):
+        self._auto_reveal_dialog = None
+        if response == "yes":
+            self._show_hidden_automatically = True
+            self._hidden_reveal_streak.clear()
 
     def _load_current_preview(self):
         a = self.asset

@@ -587,6 +587,133 @@ def test_hidden_preview_requires_button_and_rearms_when_browsing(monkeypatch, tm
     dialog._stop_video()
 
 
+@pytest.mark.parametrize(("answer", "auto_show"), [("yes", True), ("no", False)])
+def test_three_consecutive_hidden_reveals_offer_temporary_auto_show(
+    monkeypatch, tmp_path, answer, auto_show
+):
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui import preview
+
+    class AlertDialog:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+            self.responses = []
+
+        def add_response(self, response, label):
+            self.responses.append((response, label))
+
+        def set_response_appearance(self, *_args):
+            pass
+
+        def set_default_response(self, *_args):
+            pass
+
+        def set_close_response(self, *_args):
+            pass
+
+        def connect(self, _signal, callback):
+            self.callback = callback
+
+        def present(self, parent):
+            self.parent = parent
+            prompts.append(self)
+
+    assets = [
+        Asset(
+            f"hidden:{index}",
+            [SourceFile(f"/hidden-{index}.jpg", f"hidden-{index}.jpg",
+                        f"hidden-{index}.jpg", 10, 0, "photo")],
+            extra={"hidden": True},
+        )
+        for index in range(4)
+    ]
+    requested = []
+    prompts = []
+    monkeypatch.setattr(preview.Adw, "AlertDialog", AlertDialog)
+    win = SimpleNamespace(
+        get_width=lambda: 1200,
+        get_height=lambda: 800,
+        loader=SimpleNamespace(peek=lambda _file: None),
+        cache_root=tmp_path,
+        is_favorite=lambda _asset: False,
+        can_edit_favorite=lambda _asset: False,
+    )
+    monkeypatch.setattr(
+        "ios_photos.ui.preview.load_preview",
+        lambda _root, file, _callback: requested.append(file),
+    )
+
+    dialog = preview.PreviewDialog(win, assets, assets[0])
+    for index in range(3):
+        dialog.hidden_reveal_btn.emit("clicked")
+        if index < 2:
+            dialog.step(1)
+        assert len(prompts) == (1 if index == 2 else 0)
+    prompt = prompts[0]
+    assert prompt.options["heading"] == "Ausgeblendete Objekte automatisch anzeigen?"
+    assert "bis zum Schließen der Vorschau" in prompt.options["body"]
+    assert prompt.responses == [
+        ("no", "Nein, einzeln anzeigen"),
+        ("yes", "Ja, automatisch anzeigen"),
+    ]
+    assert prompt.parent is dialog
+    prompt.callback(prompt, answer)
+    dialog.step(1)
+
+    assert len(requested) == (4 if auto_show else 3)
+    assert dialog.hidden_reveal_btn.get_visible() is not auto_show
+    if not auto_show:
+        dialog.hidden_reveal_btn.emit("clicked")
+        assert len(requested) == 4
+        assert len(prompts) == 1
+    dialog._stop_video()
+
+
+def test_skipping_hidden_item_breaks_reveal_streak(monkeypatch, tmp_path):
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.preview import PreviewDialog
+
+    assets = [
+        Asset(
+            f"hidden:{index}",
+            [SourceFile(f"/hidden-{index}.jpg", f"hidden-{index}.jpg",
+                        f"hidden-{index}.jpg", 10, 0, "photo")],
+            extra={"hidden": True},
+        )
+        for index in range(5)
+    ]
+    prompts = []
+    win = SimpleNamespace(
+        get_width=lambda: 1200,
+        get_height=lambda: 800,
+        loader=SimpleNamespace(peek=lambda _file: None),
+        cache_root=tmp_path,
+        is_favorite=lambda _asset: False,
+        can_edit_favorite=lambda _asset: False,
+    )
+    monkeypatch.setattr("ios_photos.ui.preview.load_preview", lambda *_args: None)
+
+    dialog = PreviewDialog(win, assets, assets[0])
+
+    def ask_auto_reveal():
+        dialog._hidden_reveal_prompted = True
+        prompts.append(True)
+
+    monkeypatch.setattr(dialog, "_ask_auto_reveal_hidden", ask_auto_reveal)
+    dialog.hidden_reveal_btn.emit("clicked")
+    dialog.step(1)
+    dialog.step(1)
+    dialog.hidden_reveal_btn.emit("clicked")
+    dialog.step(1)
+    dialog.hidden_reveal_btn.emit("clicked")
+    assert prompts == []
+    dialog.step(1)
+    dialog.hidden_reveal_btn.emit("clicked")
+
+    assert prompts == [True]
+    dialog._stop_video()
+
+
 def test_preview_can_favorite_imported_library_asset(monkeypatch, tmp_path):
     from ios_photos.media.scanner import Asset, SourceFile
     from ios_photos.ui.preview import PreviewDialog
