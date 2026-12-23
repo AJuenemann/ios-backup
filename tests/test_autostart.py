@@ -112,6 +112,20 @@ def test_existing_mount_is_validated_again(monkeypatch):
     assert dev.state == READY
 
 
+def test_ready_mount_is_rechecked_instead_of_trusted_unchanged(monkeypatch):
+    calls = []
+    monkeypatch.setattr(device_monitor, "lock_state", lambda udid: (READY, ""))
+    monkeypatch.setattr(device_monitor, "pair_state", lambda udid: (READY, ""))
+    monkeypatch.setattr(device_monitor, "device_info", lambda udid: {})
+    monkeypatch.setattr(device_monitor, "mount",
+                        lambda udid: (calls.append(udid) or "/existing", ""))
+    monkeypatch.setattr(device_monitor.os.path, "isdir", lambda path: True)
+    dev = Device("phone", state=READY, mountpoint="/existing")
+    DeviceMonitor(lambda devices: None)._advance(dev)
+    assert calls == ["phone"]
+    assert dev.state == READY
+
+
 def test_mount_replaces_unreadable_existing_connection(monkeypatch):
     calls = []
     monkeypatch.setattr(device_monitor, "runtime_dir", lambda: Path("/runtime"))
@@ -123,11 +137,35 @@ def test_mount_replaces_unreadable_existing_connection(monkeypatch):
     monkeypatch.setattr(device_monitor.os, "listdir", unreadable)
     monkeypatch.setattr(device_monitor, "unmount", lambda path: calls.append(("unmount", path)))
     monkeypatch.setattr(device_monitor.os, "makedirs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(device_monitor.os.path, "isdir", lambda path: True)
     monkeypatch.setattr(device_monitor, "_run", lambda args, **kwargs: (calls.append(("mount", args)) or (0, "")))
     path, error = device_monitor.mount("phone")
     assert path == "/runtime/phone" and not error
     assert calls[0] == ("unmount", "/runtime/phone")
     assert calls[1][0] == "mount"
+
+
+def test_mount_checks_dcim_contents_not_only_mount_root(monkeypatch):
+    calls = []
+    monkeypatch.setattr(device_monitor, "runtime_dir", lambda: Path("/runtime"))
+    monkeypatch.setattr(device_monitor, "is_mounted", lambda path: True)
+    monkeypatch.setattr(device_monitor, "unmount", lambda path: calls.append(("unmount", path)))
+    monkeypatch.setattr(device_monitor.os.path, "isdir", lambda path: True)
+
+    def unreadable_dcim(path):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(device_monitor.os, "listdir", unreadable_dcim)
+    monkeypatch.setattr(device_monitor.os, "makedirs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(device_monitor, "_run",
+                        lambda args, **kwargs: (calls.append(("mount", args)) or (0, "")))
+    path, error = device_monitor.mount("phone")
+    assert path == "/runtime/phone"
+    assert not error
+    assert calls == [
+        ("unmount", "/runtime/phone"),
+        ("mount", ["ifuse", "/runtime/phone", "-u", "phone"]),
+    ]
 
 
 def test_broken_fuse_mount_is_still_detected(monkeypatch):
@@ -192,7 +230,13 @@ def test_readable_mount_does_not_override_screen_lock(monkeypatch):
 ])
 def test_unavailable_device_hides_content_but_only_lock_keeps_import_running(state, cancelled):
     sections, states, closed = [], [], []
+    cancelled_owners = []
     view = SimpleNamespace(
+        win=SimpleNamespace(loader=SimpleNamespace(
+            cancel_owner=cancelled_owners.append,
+        )),
+        _preview_owner="device:phone",
+        _preview_snapshot=("old-job",),
         set_title=lambda title: None,
         window_title=SimpleNamespace(set_title=lambda title: None),
         cancel_load=threading.Event(), cancel_import=threading.Event(),
@@ -209,6 +253,8 @@ def test_unavailable_device_hides_content_but_only_lock_keeps_import_running(sta
     assert sections == [[]]
     assert closed == [True]
     assert states[0][0] == state
+    assert cancelled_owners == ["device:phone"]
+    assert cancelled_owners == ["device:phone"]
 
 
 def test_unlocking_during_import_does_not_start_a_parallel_scan():

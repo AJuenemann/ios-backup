@@ -1,5 +1,6 @@
 """Import-Ansicht für ein angeschlossenes iPhone – nach dem Vorbild von Apple Fotos."""
 
+import logging
 import threading
 import time
 
@@ -8,12 +9,20 @@ from gi.repository import Adw, Gio, GLib, Gtk
 from ..device.monitor import CONNECTING, ERROR, LOCKED, READY, UNTRUSTED
 from ..library.importer import run_import
 from ..media.metadata import apply_metadata
-from ..media.scanner import scan_dcim
+from ..media.scanner import normalize_dcim_rel, read_iphone_asset_flags, scan_dcim
 from .dialogs import alert, ask_text
 from .photogrid import PhotoGrid, Section
 from .util import fmt_count, fmt_day, fmt_int, fmt_size, group_by_day, idle, run_in_thread
 
 FILTERS = [("all", "Alle Objekte"), ("photo", "Fotos"), ("video", "Videos"), ("live", "Live Photos")]
+log = logging.getLogger(__name__)
+
+
+class _ScanResult(list):
+    def __init__(self, assets, device_favorites=None, device_hidden=None):
+        super().__init__(assets)
+        self.device_favorites = device_favorites
+        self.device_hidden = device_hidden
 
 
 def _match(asset, flt):
@@ -34,20 +43,19 @@ class ImportView(Adw.NavigationPage):
         self.importing = False
         self.cancel_import = None
         self.cancel_load = threading.Event()
+        self._preview_owner = f"device:{device.udid}"
+        self._preview_snapshot = ()
+        self._showing_failed = False
         self._album_ids = []
         self._refreshing = False
         self._loaded_at = 0.0
+        self._preview_status_id = 0
 
         self.toolbar = Adw.ToolbarView()
         self.set_child(self.toolbar)
-        self.toolbar.add_top_bar(Adw.Banner(
-            title="Kein Lösch-/Ausblendefilter: Alle über USB zugänglichen DCIM-Dateien "
-                  "können importiert werden, auch ausgeblendete oder zuletzt gelöschte.",
-            revealed=True,
-        ))
 
         # ---- Kopfzeile
-        header = Adw.HeaderBar()
+        header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
         self.window_title = Adw.WindowTitle(title=device.name, subtitle=device.subtitle)
         header.set_title_widget(self.window_title)
 
@@ -57,6 +65,7 @@ class ImportView(Adw.NavigationPage):
         menu.append("iPhone auswerfen", "imp.eject")
         menu_btn = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu,
                                   tooltip_text="Weitere Optionen")
+        header.pack_end(self.win.make_window_controls())
         header.pack_end(menu_btn)
         header.pack_end(Gtk.Button(label="Alle auswählen", action_name="win.select-all",
                                    tooltip_text="Alle angezeigten Objekte auswählen (Strg+A)"))
@@ -103,7 +112,15 @@ class ImportView(Adw.NavigationPage):
 
         # ---- Inhalt
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        self.grid = PhotoGrid(win.loader, dim_imported=True, show_edit_badge=False)
+        self.grid = PhotoGrid(
+            win.loader,
+            dim_imported=True,
+            show_edit_badge=False,
+            failure_reason=lambda asset: win.loader.failure_reason(asset.display),
+            favorite_callback=win.is_favorite,
+            hide_hidden_thumbnails=True,
+        )
+        self.grid.loader_owner = self._preview_owner
         self.grid.set_zoom(self.win.zoom)
         self.grid.zoom_changed = self.win.set_zoom
         self.grid.on_selection_changed = self._on_selection
@@ -125,6 +142,21 @@ class ImportView(Adw.NavigationPage):
         self.state_page.set_child(self.state_button)
         self.stack.add_named(self.state_page, "state")
         self.toolbar.set_content(self.stack)
+
+        self.preview_status = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER,
+                                      margin_top=8, margin_bottom=8)
+        self.preview_spinner = Adw.Spinner(width_request=20, height_request=20)
+        self.preview_status_label = Gtk.Label()
+        self.preview_failures_button = Gtk.Button()
+        self.preview_failures_button.add_css_class("link")
+        self.preview_failures_button.connect("clicked", self._toggle_failed_filter)
+        self.preview_failures_button.set_visible(False)
+        self.preview_status.append(self.preview_spinner)
+        self.preview_status.append(self.preview_status_label)
+        self.preview_status.append(self.preview_failures_button)
+        self.preview_status_revealer = Gtk.Revealer(child=self.preview_status,
+                                                    reveal_child=False)
+        self.toolbar.add_top_bar(self.preview_status_revealer)
 
         # ---- Fortschritt
         prog = Gtk.Box(spacing=12)
@@ -173,6 +205,8 @@ class ImportView(Adw.NavigationPage):
             elif self.assets is not None:
                 self._show_content()
         else:
+            self.win.loader.cancel_owner(self._preview_owner)
+            self._preview_snapshot = ()
             self.cancel_load.set()
             self.loading = False
             self.assets = None
@@ -248,9 +282,44 @@ class ImportView(Adw.NavigationPage):
             return None
         lib = self.win.library
         lib.mark_status(assets)
+        if self.device.fake:
+            favorites, hidden = None, set()
+        else:
+            favorites, hidden = read_iphone_asset_flags(self.device.mountpoint)
+            if hidden is None:
+                raise RuntimeError(
+                    "Der Status ausgeblendeter iPhone-Objekte ist nicht lesbar. "
+                    "Der Import wurde zum Schutz vor einem unbeabsichtigten Import gestoppt."
+                )
+        result = _ScanResult(assets, favorites, hidden)
+        if favorites is not None:
+            found = set()
+            for asset in assets:
+                paths = {
+                    normalize_dcim_rel(file.rel)
+                    for file in asset.media_files
+                }
+                paths.discard(None)
+                matched = paths & favorites
+                found.update(matched)
+                asset.extra["favorite"] = bool(matched)
+                asset.extra["favorite_source"] = "iphone"
+            missing = len(favorites - found)
+            if missing:
+                log.warning(
+                    "%d iPhone-Favoriten sind nicht in den DCIM-Dateien vorhanden", missing
+                )
+        if hidden is not None:
+            for asset in assets:
+                paths = {
+                    normalize_dcim_rel(file.rel)
+                    for file in asset.media_files
+                }
+                paths.discard(None)
+                asset.extra["hidden"] = bool(paths & hidden)
         need = [a for a in assets if a.date is None]
         apply_metadata(need, progress=progress_meta, cancel=cancel, cache=self.win.metacache)
-        return assets
+        return result
 
     def load(self):
         if self.win.library is None:
@@ -301,15 +370,100 @@ class ImportView(Adw.NavigationPage):
             return
         self.loading = False
         if assets is None:
+            self.win.loader.cancel_owner(self._preview_owner)
+            self._preview_snapshot = ()
+            self.assets = None
             self._show_state(LOCKED)
             return
-        self.assets = assets
+        device_favorites = getattr(assets, "device_favorites", None)
+        self.assets = list(assets)
+        if device_favorites is not None and self.device.udid:
+            favorites = sorted(
+                asset.key for asset in self.assets if asset.extra.get("favorite")
+            )
+            self.win.config.set_device(self.device.udid, favorites=favorites)
+            self.win.rebuild_sidebar()
+        favorite_updates = {}
+        for asset in self.assets:
+            extra = getattr(asset, "extra", None)
+            if extra is None:
+                extra = {}
+                asset.extra = extra
+            udid = getattr(self.device, "udid", None)
+            if udid:
+                extra["source_udid"] = udid
+            if hasattr(self.win, "is_favorite"):
+                extra["favorite"] = self.win.is_favorite(asset)
+                asset_id = extra.get("id")
+                if asset_id is not None:
+                    favorite_updates[asset_id] = extra["favorite"]
+        library = getattr(self.win, "library", None)
+        if favorite_updates and library is not None:
+            library.sync_favorites(favorite_updates)
+        self._preview_snapshot = self.win.loader.schedule(
+            (asset.display for asset in assets), self._preview_owner
+        )
         self._loaded_at = time.monotonic()
         self._show_content(scroll=None if quiet else "top", quiet=quiet)
+        self._start_preview_status()
 
     def _load_failed(self, err):
         self.loading = False
         self._show_state(ERROR, str(err))
+
+    def _start_preview_status(self):
+        if self._preview_status_id:
+            return
+        self.preview_status_revealer.set_reveal_child(True)
+        self._preview_status_id = GLib.timeout_add(500, self._update_preview_status)
+
+    def _update_preview_status(self):
+        if self.assets is None or self.device.state != READY:
+            self.preview_status_revealer.set_reveal_child(False)
+            self._preview_status_id = 0
+            return False
+        if not self._preview_snapshot:
+            self.preview_status_revealer.set_reveal_child(False)
+            return True
+        progress = self.win.loader.progress(self._preview_snapshot)
+        pending = progress["queued"] + progress["running"]
+        failed = progress["failed"]
+        self.preview_failures_button.set_label(
+            "Alle Objekte" if self._showing_failed else f"{fmt_int(failed)} fehlgeschlagen"
+        )
+        self.preview_failures_button.set_tooltip_text(
+            "Alle Objekte anzeigen" if self._showing_failed
+            else "Fehlgeschlagene Vorschauen anzeigen"
+        )
+        self.preview_failures_button.set_visible(bool(failed) or self._showing_failed)
+        if pending:
+            self.preview_status_label.set_label(
+                f"Vorschauen: {fmt_int(progress['succeeded'])}/"
+                f"{fmt_int(progress['total'])} erstellt · {fmt_int(pending)} offen"
+            )
+            self.preview_spinner.set_visible(True)
+            self.preview_status_revealer.set_reveal_child(True)
+        elif failed:
+            self.preview_status_label.set_label(
+                f"{fmt_int(progress['succeeded'])}/{fmt_int(progress['total'])} erstellt"
+            )
+            self.preview_spinner.set_visible(False)
+            self.preview_status_revealer.set_reveal_child(True)
+        else:
+            self.preview_status_label.set_label(
+                f"Alle {fmt_int(progress['total'])} Vorschauen erstellt"
+            )
+            self.preview_spinner.set_visible(False)
+            self.preview_status_revealer.set_reveal_child(True)
+        return True
+
+    def _failed_assets(self):
+        paths = set(self.win.loader.failed_paths(self._preview_snapshot))
+        return [asset for asset in self.assets or () if asset.display.path in paths]
+
+    def _toggle_failed_filter(self, *_):
+        self._showing_failed = not self._showing_failed
+        self.rebuild(scroll="top")
 
     # ---------------------------------------------------------- Darstellung
     def _show_content(self, scroll=None, quiet=False):
@@ -328,33 +482,58 @@ class ImportView(Adw.NavigationPage):
     def rebuild(self, scroll=None):
         if self.assets is None:
             return
-        flt = [k for k, _ in FILTERS][self.filter_dd.get_selected()]
+        self.filter_dd.set_sensitive(not self._showing_failed)
         hide = bool(self.win.config.get("hide_imported"))
-        visible = [a for a in self.assets if not a.extra.get("hidden")]
-        shown = [a for a in visible if _match(a, flt)]
-        new_active = [a for a in shown if a.status == "new"]
-        old_active = [a for a in shown if a.status == "imported"]
+        visible = self.assets
         sections = []
-        if new_active:
-            sections.append(Section(
-                "Neue Objekte",
-                f"{fmt_count(len(new_active))} · {fmt_size(sum(a.size for a in new_active))}",
-                [],
-                level=1,
-                select_items=new_active,
-                key="new",
-            ))
-            for day, items in group_by_day(new_active, descending=True):
-                sections.append(Section(fmt_day(day), fmt_count(len(items)), items, key=f"new-{day}"))
+        if self._showing_failed:
+            failed_keys = {asset.key for asset in self._failed_assets()}
+            failed_assets = [asset for asset in visible if asset.key in failed_keys]
+            if failed_assets:
+                sections.append(Section(
+                    "Fehlgeschlagene Vorschauen",
+                    fmt_count(len(failed_assets)),
+                    failed_assets,
+                    level=1,
+                    key="failed",
+                ))
+            else:
+                sections.append(Section(
+                    "Keine fehlgeschlagenen Vorschauen",
+                    "Alle Vorschauen wurden erstellt.",
+                    [],
+                    level=1,
+                    selectable_header=False,
+                    key="failed",
+                ))
         else:
-            sections.append(Section("Keine neuen Objekte",
-                                    "Alle Fotos und Videos auf diesem iPhone wurden bereits importiert.",
-                                    [], level=1, selectable_header=False, key="new"))
-        if old_active and not hide:
-            sections.append(Section("Bereits importiert", fmt_count(len(old_active)), [], level=1,
-                                    select_items=old_active, key="old"))
-            for day, items in group_by_day(old_active, descending=True):
-                sections.append(Section(fmt_day(day), fmt_count(len(items)), items, key=f"old-{day}"))
+            flt = [k for k, _ in FILTERS][self.filter_dd.get_selected()]
+            shown = [a for a in visible if _match(a, flt)]
+            new_active = [a for a in shown if a.status == "new"]
+            if new_active:
+                sections.append(Section(
+                    "Neue Objekte",
+                    f"{fmt_count(len(new_active))} · {fmt_size(sum(a.size for a in new_active))}",
+                    [],
+                    level=1,
+                    select_items=new_active,
+                    key="new",
+                ))
+                for day, items in group_by_day(new_active, descending=True):
+                    sections.append(Section(
+                        fmt_day(day), fmt_count(len(items)), items,
+                        key=f"new-{day}",
+                    ))
+            else:
+                sections.append(Section("Keine neuen Objekte",
+                                        "Alle Fotos und Videos auf diesem iPhone wurden bereits importiert.",
+                                        [], level=1, selectable_header=False, key="new"))
+            old_active = [a for a in shown if a.status == "imported"]
+            if old_active and not hide:
+                sections.append(Section("Bereits importiert", fmt_count(len(old_active)), [], level=1,
+                                        select_items=old_active, key="old"))
+                for day, items in group_by_day(old_active, descending=True):
+                    sections.append(Section(fmt_day(day), fmt_count(len(items)), items, key=f"old-{day}"))
         self.grid.set_sections(sections, scroll=scroll)
         total_new = sum(1 for a in self.assets if a.status == "new")
         self.window_title.set_subtitle(
@@ -381,12 +560,16 @@ class ImportView(Adw.NavigationPage):
         self.import_sel_btn.set_sensitive(bool(sel_new))
         self.import_sel_btn.set_label(
             f"{fmt_int(len(sel_new))} importieren" if sel_new else "Auswahl importieren")
+        self.import_all_btn.set_label("Alle neuen Objekte importieren")
         self.import_all_btn.set_sensitive(ready and bool(all_new))
         self.album_dd.set_sensitive(not self.importing)
         self.actions.lookup_action("import-selected").set_enabled(bool(sel_new))
 
     def set_zoom(self, size):
         self.grid.set_zoom(size)
+
+    def select_all(self):
+        self.grid.select_all()
 
     def _preview_current(self):
         cur = self.grid.current()
@@ -551,5 +734,6 @@ class ImportView(Adw.NavigationPage):
 
     def shutdown(self):
         self.cancel_load.set()
+        self.win.loader.cancel_owner(self._preview_owner)
         if self.cancel_import:
             self.cancel_import.set()

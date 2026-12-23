@@ -4,7 +4,7 @@ import os
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from ..config import APP_ICON, APP_NAME, cache_dir
+from ..config import APP_ICON, APP_NAME, app_version, cache_dir
 from ..device.monitor import CONNECTING, LOCKED, READY, UNTRUSTED
 from ..library.db import Library
 from ..library.legacy import DATE_DIR_RE
@@ -59,7 +59,9 @@ class SidebarRow(Gtk.ListBoxRow):
 
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title=APP_NAME, default_width=1280, default_height=820)
+        super().__init__(application=app, title=f"{APP_NAME} · Version {app_version()}",
+                         default_width=1280, default_height=820)
+        self.set_decorated(True)
         self.app = app
         self.config = app.config
         self.zoom = int(self.config.get("thumb_size") or 150)
@@ -85,8 +87,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         # ---- Seitenleiste
         side_tv = Adw.ToolbarView()
-        side_header = Adw.HeaderBar()
-        side_header.set_title_widget(Adw.WindowTitle(title=APP_NAME))
+        side_header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
+        side_header.set_title_widget(
+            Adw.WindowTitle(title=f"{APP_NAME} · Version {app_version()}"))
         menu = Gio.Menu()
         menu.append("Neues Album …", "win.new-album")
         sec = Gio.Menu()
@@ -112,6 +115,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.open_library()
         self.rebuild_sidebar()
         self.select_sidebar("library")
+        self.show_initial_view()
 
     # ------------------------------------------------------------ Aktionen
     def _install_actions(self):
@@ -140,7 +144,7 @@ class MainWindow(Adw.ApplicationWindow):
         if isinstance(page, LibraryView):
             page.select_all()
         elif isinstance(page, ImportView) and page.stack.get_visible_child_name() == "grid":
-            page.grid.select_all()
+            page.select_all()
 
     def _reload_current(self):
         page = self.split.get_content()
@@ -152,7 +156,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _about(self):
         about = Adw.AboutDialog(
             application_name=APP_NAME, application_icon=APP_ICON,
-            version="1.0.0", developer_name="A. Jünemann",
+            version=app_version(), developer_name="A. Jünemann",
             comments="Fotos und Videos vom iPhone importieren – nach dem Vorbild von Apple Fotos.",
             license_type=Gtk.License.MIT_X11)
         about.present(self)
@@ -199,6 +203,29 @@ class MainWindow(Adw.ApplicationWindow):
         scale.connect("value-changed", lambda s: self.set_zoom(s.get_value()))
         self._zoom_scales.append(scale)
         return scale
+
+    def make_window_controls(self):
+        """Fallback-Steuerelemente für Systeme, die CSD-Title-Buttons nicht darstellen."""
+        controls = Gtk.Box(spacing=2)
+        minimize = Gtk.Button(icon_name="window-minimize-symbolic",
+                              tooltip_text="Fenster minimieren")
+        minimize.add_css_class("flat")
+        minimize.connect("clicked", lambda *_: self.minimize())
+        controls.append(minimize)
+
+        maximize = Gtk.Button(icon_name="window-maximize-symbolic",
+                              tooltip_text="Fenster maximieren")
+        maximize.add_css_class("flat")
+        maximize.connect("clicked", lambda *_: self.maximize() if not self.is_maximized()
+                          else self.unmaximize())
+        controls.append(maximize)
+
+        close = Gtk.Button(icon_name="window-close-symbolic",
+                           tooltip_text="Fenster schließen")
+        close.add_css_class("flat")
+        close.connect("clicked", lambda *_: self.close())
+        controls.append(close)
+        return controls
 
     def set_zoom(self, size):
         size = int(size)
@@ -302,6 +329,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.sidebar.remove_all()
         lib = self.library
         counts = lib.counts() if lib else {}
+        device_favorites = sum(
+            len(info.get("favorites", []))
+            for info in self.config.get("devices").values()
+        )
+        counts["favorites"] = counts.get("favorites", 0) + device_favorites
         rows = [SidebarRow("library", "Mediathek", "image-x-generic-symbolic", "Fotos", counts.get("all"))]
         for rid, title, icon, key in (
             ("videos", "Videos", "camera-video-symbolic", "video"),
@@ -312,6 +344,8 @@ class MainWindow(Adw.ApplicationWindow):
             if counts.get(key):
                 rows.append(SidebarRow(rid, title, icon, "Medientypen", counts[key]))
         rows.append(SidebarRow("imports", "Importe", "folder-download-symbolic", "Alben"))
+        rows.append(SidebarRow("favorites", "Favoriten", "heart-filled-symbolic", "Alben",
+                               counts.get("favorites", 0)))
         rows.append(SidebarRow("hidden", "Ausgeblendet", "view-conceal-symbolic", "Alben",
                                counts.get("hidden")))
         for al in lib.albums() if lib else []:
@@ -351,6 +385,10 @@ class MainWindow(Adw.ApplicationWindow):
                 return True
             row = row.get_next_sibling()
         return False
+
+    def show_initial_view(self):
+        if self._current_id is None:
+            self.show_view("library")
 
     def _on_row_selected(self, _lb, row):
         if row is None or getattr(self, "_rebuilding", False):
@@ -415,6 +453,8 @@ class MainWindow(Adw.ApplicationWindow):
         for udid in list(self.import_views):
             if udid not in devices:
                 view = self.import_views[udid]
+                self.loader.cancel_owner(view._preview_owner)
+                view._preview_snapshot = ()
                 if view.importing:
                     continue
                 view.shutdown()
@@ -457,6 +497,40 @@ class MainWindow(Adw.ApplicationWindow):
             self.on_devices_changed(self.devices)
 
     # ------------------------------------------------------------- Vorschau
+    def is_favorite(self, asset):
+        extra = getattr(asset, "extra", None) or {}
+        if asset.key.startswith("lib:") and extra.get("id") is not None:
+            return bool(extra.get("favorite", False))
+        udid = extra.get("source_udid")
+        if udid:
+            favorites = self.config.device(udid).get("favorites", [])
+            return asset.key in favorites
+        if extra.get("id") is not None:
+            return bool(extra.get("favorite", False))
+        if extra.get("favorite") is not None:
+            return bool(extra["favorite"])
+        return False
+
+    def can_edit_favorite(self, asset):
+        extra = getattr(asset, "extra", None) or {}
+        return asset.key.startswith("lib:") or not extra.get("source_udid")
+
+    def toggle_favorite(self, asset):
+        if not self.can_edit_favorite(asset):
+            return self.is_favorite(asset)
+        favorite = not self.is_favorite(asset)
+        extra = getattr(asset, "extra", None)
+        if extra is None:
+            extra = {}
+            asset.extra = extra
+        extra["favorite"] = favorite
+        asset_id = extra.get("id")
+        if asset_id is not None and self.library is not None:
+            self.library.set_favorite(asset_id, favorite)
+            self.library_changed()
+        self.rebuild_sidebar()
+        return favorite
+
     def open_preview(self, assets, asset):
         if not assets:
             return
@@ -474,8 +548,8 @@ class MainWindow(Adw.ApplicationWindow):
                     return
             grid = getattr(page, "grid", None)
             if grid is not None:
+                grid.refresh_states()
                 cur = dlg.asset
-                grid.select_only(cur)
                 grid.scroll_to_asset(cur)
                 grid.grab_focus()
 

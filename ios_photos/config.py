@@ -3,12 +3,26 @@
 import json
 import os
 import threading
+import tomllib
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 APP_ID = "io.github.ajuenemann.IosPhotos"
 APP_ICON = f"{APP_ID}-rosette"
 APP_NAME = "iPhone Fotos"
-DEFAULT_LIBRARY = "/run/media/dude/DATA/iPhone_Backup"
+DEFAULT_LIBRARY = str(Path.home() / "iPhone Fotos")
+
+
+def app_version():
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    try:
+        with pyproject.open("rb") as fh:
+            return tomllib.load(fh)["project"]["version"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        try:
+            return version("ios-photos")
+        except PackageNotFoundError:
+            return "unbekannt"
 
 
 def _xdg(var, fallback):

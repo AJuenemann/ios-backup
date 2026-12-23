@@ -1,5 +1,6 @@
 import builtins
 import io
+import os
 import threading
 from types import SimpleNamespace
 
@@ -10,14 +11,408 @@ from ios_photos.library import importer
 from ios_photos.ui.thumbloader import ThumbLoader
 
 
+def _take_job(loader, sources=("local",)):
+    with loader._cond:
+        return loader._take_locked(sources)[0]
+
+
+def test_thumbnail_loader_uses_parallel_still_and_video_workers(tmp_path):
+    loader = ThumbLoader(tmp_path)
+    assert len(loader._worker_threads) == 4
+    assert all(worker.is_alive() for worker in loader._worker_threads)
+    loader.stop()
+
+
+def test_thumbnail_loader_reports_pending_queue(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    file = SimpleNamespace(path="photo", ftype="photo")
+    snapshot = loader.schedule([file], "device")
+    assert loader.progress(snapshot) == {
+        "total": 1, "queued": 1, "running": 0, "succeeded": 0, "failed": 0,
+    }
+    job = _take_job(loader)
+    assert job.file is file
+    assert loader.progress(snapshot)["running"] == 1
+    loader._deliver(job, None, error=OSError("Datei nicht lesbar"))
+    assert loader.pending_count() == 0
+    assert loader.queued_count() == 0
+    assert loader.failed_count() == 1
+    assert loader.failed_paths(snapshot) == ("photo",)
+    assert loader.failure_reason(file) == "Datei nicht lesbar"
+    snapshot = loader.schedule([file], "device")
+    assert loader.progress(snapshot)["queued"] == 1
+    loader._deliver(_take_job(loader), object())
+    assert loader.progress(snapshot)["succeeded"] == 1
+    assert loader.failed_count() == 0
+    loader.stop()
+
+
+def test_scan_reuses_cached_previews_without_queuing_decode(tmp_path):
+    from ios_photos.media.thumbnails import cache_path
+
+    loader = ThumbLoader(tmp_path, workers=0)
+    file = SimpleNamespace(
+        path=str(tmp_path / "photo.jpg"), ftype="photo", mtime=1.0, size=10,
+    )
+    cached_path = cache_path(loader.cache_root, file.path, loader.size, file.mtime, file.size)
+    os.makedirs(os.path.dirname(cached_path), exist_ok=True)
+    with open(cached_path, "wb") as cached:
+        cached.write(b"existing cache")
+
+    snapshot = loader.schedule([file], "device")
+
+    assert loader.progress(snapshot)["succeeded"] == 1
+    assert loader.queued_count() == 0
+    loader.request(file, lambda _texture: None)
+    assert _take_job(loader).mode == "hydrate"
+    loader.stop()
+
+
+def test_import_scan_schedules_all_assets_for_background_loading():
+    from ios_photos.device.monitor import READY
+    from ios_photos.ui.import_view import ImportView
+
+    files = [SimpleNamespace(path=f"/phone/{i}.jpg") for i in range(3)]
+    assets = [SimpleNamespace(display=file) for file in files]
+    scheduled = []
+
+    def schedule(items, owner):
+        items = tuple(items)
+        scheduled.append((items, owner))
+        return tuple(file.path for file in items)
+
+    view = SimpleNamespace(
+        assets=None,
+        loading=True,
+        importing=False,
+        device=SimpleNamespace(state=READY),
+        win=SimpleNamespace(loader=SimpleNamespace(schedule=schedule)),
+        _preview_owner="device:phone",
+        _show_content=lambda **kwargs: None,
+        _start_preview_status=lambda: None,
+    )
+
+    ImportView._loaded(view, assets)
+
+    assert scheduled == [(tuple(files), "device:phone")]
+    assert view._preview_snapshot == tuple(file.path for file in files)
+
+
+def test_background_previews_skip_texture_decode_until_requested(tmp_path, monkeypatch):
+    from ios_photos.ui import thumbloader
+
+    loader = ThumbLoader(tmp_path, workers=0)
+    file = SimpleNamespace(path="photo.jpg", ftype="photo", mtime=0, size=1)
+    snapshot = loader.schedule([file], "device")
+    texture = object()
+    texture_paths = []
+    callbacks = []
+    idle_callbacks = []
+    cache_validation = []
+
+    def get_thumbnail(*args, **kwargs):
+        cache_validation.append(kwargs["validate_cache"])
+        return "thumbnail.jpg"
+
+    monkeypatch.setattr(thumbloader, "get_thumbnail", get_thumbnail)
+    monkeypatch.setattr(
+        thumbloader,
+        "Gdk",
+        SimpleNamespace(Texture=SimpleNamespace(
+            new_from_filename=lambda path: texture_paths.append(path) or texture,
+        )),
+    )
+    monkeypatch.setattr(
+        thumbloader,
+        "GLib",
+        SimpleNamespace(idle_add=lambda callback, *args: idle_callbacks.append((callback, args))),
+    )
+
+    loader._process(_take_job(loader))
+
+    assert texture_paths == []
+    loader.request(file, callbacks.append)
+    callback, args = idle_callbacks.pop()
+    callback(*args)
+    assert loader.progress(snapshot)["succeeded"] == 1
+    assert texture_paths == []
+    assert cache_validation == [False]
+
+    loader._process(_take_job(loader))
+    callback, args = idle_callbacks.pop()
+    callback(*args)
+
+    assert texture_paths == ["thumbnail.jpg"]
+    assert cache_validation == [False, True]
+    assert callbacks == [texture]
+    assert loader.peek(file) is texture
+    loader.stop()
+
+
+def test_thumbnail_loader_routes_video_to_separate_queue(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    still = SimpleNamespace(path="still.jpg", ftype="photo")
+    video = SimpleNamespace(path="video.mov", ftype="video")
+    loader.schedule([still, video], "device")
+    assert loader._jobs[loader.key_for(still)].source == "local"
+    assert loader._jobs[loader.key_for(video)].source == "video"
+    loader.stop()
+
+
+def test_thumbnail_loader_starts_with_first_bound_thumbnail(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    top = SimpleNamespace(path="top.jpg", ftype="photo")
+    bottom = SimpleNamespace(path="bottom.jpg", ftype="photo")
+    loader.schedule([top, bottom], "device")
+    loader.request(top, lambda tex: None, owner="device")
+    assert _take_job(loader).file is top
+    loader.stop()
+
+
+def test_prefetch_keeps_all_items_queued_when_cells_unbind(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    files = [SimpleNamespace(path=f"{i}.jpg", ftype="photo") for i in range(3)]
+    snapshot = loader.schedule(files, "device")
+    callback = lambda tex: None
+    loader.request(files[1], callback, owner="device")
+    assert loader.progress(snapshot)["queued"] == 3
+    assert loader._jobs[loader.key_for(files[1])].priority == 0
+
+    loader.cancel(files[1], callback)
+
+    assert loader.progress(snapshot)["queued"] == 3
+    assert loader.queued_count() == 3
+    loader.stop()
+
+
+def test_disconnect_cancels_device_queue_and_new_scan_resumes(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    files = [SimpleNamespace(path=f"{i}.jpg", ftype="photo") for i in range(2)]
+    loader.schedule(files, "device")
+
+    loader.cancel_owner("device")
+
+    assert loader.queued_count() == 0
+    snapshot = loader.schedule(files, "device")
+    assert loader.progress(snapshot)["queued"] == len(files)
+    loader.stop()
+
+
+def test_thumbnail_loader_prioritizes_bound_requests_in_order(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    files = [SimpleNamespace(path=f"{name}.jpg", ftype="photo")
+             for name in ("top", "middle", "bottom")]
+    loader.schedule(files, "device")
+    loader.prioritize(visible=[files[2], files[1]])
+    assert _take_job(loader).file is files[2]
+    assert _take_job(loader).file is files[1]
+    loader.stop()
+
+
+def test_preview_status_counts_queue_once_and_shows_failures(tmp_path):
+    from ios_photos.device.monitor import READY
+    from ios_photos.ui.import_view import ImportView
+
+    loader = ThumbLoader(tmp_path, workers=0)
+    file = SimpleNamespace(path="photo.jpg", ftype="photo")
+    snapshot = loader.schedule([file], "device")
+    label = SimpleNamespace(text="")
+    label.set_label = lambda text: setattr(label, "text", text)
+    failures_button = SimpleNamespace(text="", visible=False)
+    failures_button.set_label = lambda text: setattr(failures_button, "text", text)
+    failures_button.set_visible = lambda visible: setattr(failures_button, "visible", visible)
+    failures_button.set_tooltip_text = lambda _text: None
+    revealer = SimpleNamespace(visible=False)
+    revealer.set_reveal_child = lambda visible: setattr(revealer, "visible", visible)
+    spinner = SimpleNamespace(visible=False)
+    spinner.set_visible = lambda visible: setattr(spinner, "visible", visible)
+    view = SimpleNamespace(
+        assets=[SimpleNamespace(display=file)],
+        _preview_snapshot=snapshot,
+        _showing_failed=False,
+        device=SimpleNamespace(state=READY),
+        win=SimpleNamespace(loader=loader),
+        preview_status_label=label,
+        preview_failures_button=failures_button,
+        preview_status_revealer=revealer,
+        preview_spinner=spinner,
+    )
+
+    assert ImportView._update_preview_status(view)
+    assert label.text == "Vorschauen: 0/1 erstellt · 1 offen"
+    assert revealer.visible
+
+    loader._deliver(_take_job(loader), None)
+    assert ImportView._update_preview_status(view)
+    assert label.text == "0/1 erstellt"
+    assert failures_button.text == "1 fehlgeschlagen"
+    assert failures_button.visible
+    assert ImportView._failed_assets(view) == view.assets
+    assert revealer.visible
+    assert not spinner.visible
+
+    snapshot = loader.schedule([file], "device")
+    view._preview_snapshot = snapshot
+    loader._deliver(_take_job(loader), object())
+    assert ImportView._update_preview_status(view)
+    assert label.text == "Alle 1 Vorschauen erstellt"
+    assert not failures_button.visible
+    loader.stop()
+
+
+def test_failed_preview_filter_shows_only_failed_assets(tmp_path):
+    from ios_photos.ui.import_view import ImportView
+
+    loader = ThumbLoader(tmp_path, workers=0)
+    failed_file = SimpleNamespace(path="failed.jpg", ftype="photo")
+    good_file = SimpleNamespace(path="good.jpg", ftype="photo")
+    snapshot = loader.schedule([failed_file, good_file], "device")
+    for _ in range(2):
+        job = _take_job(loader)
+        loader._deliver(job, None if job.file is failed_file else object())
+    failed_asset = SimpleNamespace(
+        key="failed", display=failed_file, status="new", extra={}, size=1,
+    )
+    good_asset = SimpleNamespace(
+        key="good", display=good_file, status="new", extra={}, size=1,
+    )
+    captured = {}
+    view = SimpleNamespace(
+        assets=[failed_asset, good_asset],
+        _preview_snapshot=snapshot,
+        _showing_failed=True,
+        filter_dd=SimpleNamespace(
+            get_selected=lambda: 0,
+            set_sensitive=lambda value: captured.setdefault("filter_enabled", value),
+        ),
+        win=SimpleNamespace(
+            loader=loader,
+            config=SimpleNamespace(get=lambda _key: False),
+        ),
+        grid=SimpleNamespace(
+            set_sections=lambda sections, scroll=None:
+                captured.update(sections=sections, scroll=scroll),
+        ),
+        window_title=SimpleNamespace(set_subtitle=lambda _value: None),
+        _update_buttons=lambda: None,
+    )
+    view._failed_assets = lambda: ImportView._failed_assets(view)
+
+    ImportView.rebuild(view, scroll="top")
+
+    assert captured["filter_enabled"] is False
+    assert captured["scroll"] == "top"
+    assert captured["sections"][0].items == [failed_asset]
+    loader.stop()
+
+
+def test_scrolling_cancels_queued_offscreen_thumbnails(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    offscreen = SimpleNamespace(path="offscreen.jpg", ftype="photo")
+    offscreen_cb = lambda tex: None
+    loader.request(offscreen, offscreen_cb)
+    loader.cancel(offscreen, offscreen_cb)
+    assert loader.queued_count() == 0
+    loader.stop()
+
+
+def test_scrolling_prioritizes_latest_ifuse_thumbnail(tmp_path, monkeypatch):
+    from ios_photos.ui import thumbloader
+
+    monkeypatch.setattr(thumbloader, "is_ifuse_path", lambda path: True)
+    loader = ThumbLoader(tmp_path, workers=2)
+    first = SimpleNamespace(path="first.jpg", ftype="photo")
+    offscreen = SimpleNamespace(path="offscreen.jpg", ftype="photo")
+    visible = SimpleNamespace(path="visible.jpg", ftype="photo")
+    started, release, visible_done = threading.Event(), threading.Event(), threading.Event()
+    processed = []
+
+    def process(job):
+        processed.append(job.file.path)
+        if job.file is first:
+            started.set()
+            assert release.wait(3)
+        elif job.file is visible:
+            visible_done.set()
+        loader._deliver(job, object())
+
+    loader._process = process
+    loader.schedule([first, offscreen, visible], "device")
+    assert started.wait(3)
+    loader.prioritize(visible=[visible])
+    release.set()
+    assert visible_done.wait(3)
+    assert processed[:2] == ["first.jpg", "visible.jpg"]
+    loader.cancel_owner("device")
+    loader.stop()
+
+
+def test_iphone_favorite_is_read_only_in_the_app(tmp_path):
+    from ios_photos.config import Config
+    from ios_photos.ui.window import MainWindow
+
+    config = Config(tmp_path / "config.json")
+    asset = SimpleNamespace(
+        key="100APPLE/IMG_1",
+        extra={"source_udid": "read-only-test-phone", "id": 7, "favorite": False},
+    )
+    library_calls = []
+    win = SimpleNamespace(
+        config=config,
+        library=SimpleNamespace(
+            set_favorite=lambda asset_id, favorite: library_calls.append((asset_id, favorite)),
+        ),
+        rebuild_sidebar=lambda: None,
+        library_changed=lambda: None,
+        is_favorite=lambda item: MainWindow.is_favorite(win, item),
+        can_edit_favorite=lambda item: MainWindow.can_edit_favorite(win, item),
+    )
+
+    assert not MainWindow.is_favorite(win, asset)
+    assert not MainWindow.can_edit_favorite(win, asset)
+    assert MainWindow.toggle_favorite(win, asset) is False
+    assert not MainWindow.is_favorite(win, asset)
+    assert config.device("read-only-test-phone").get("favorites", []) == []
+    assert library_calls == []
+
+
+def test_library_favorite_filter_and_toggle(tmp_path):
+    from ios_photos.library.db import Library
+    from ios_photos.media.scanner import Asset, SourceFile
+
+    root = tmp_path / "library"
+    root.mkdir()
+    library = Library(root)
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"photo")
+    source = SourceFile(str(photo), "photo.jpg", "photo.jpg", 5, 1.0, "photo")
+    asset = Asset("source/photo", [source])
+    asset_id = library.add_asset(asset, {source: "photo.jpg"}, commit=True)
+
+    library.set_favorite(asset_id, True)
+    favorites = library.query(favorite=True)
+
+    assert len(favorites) == 1
+    assert favorites[0].extra["favorite"] is True
+    assert library.counts()["favorites"] == 1
+    device_asset = Asset(
+        "source/photo",
+        [SourceFile(str(photo), "photo.jpg", "photo.jpg", 5, 1.0, "photo")],
+    )
+    library.mark_status([device_asset])
+    assert device_asset.status == "imported"
+    library.close()
+
+
 def test_recycled_cell_ignores_outdated_thumbnail_callback():
     from ios_photos.media.scanner import Asset, SourceFile
     from ios_photos.ui.photogrid import PhotoGrid, ThumbCell
 
     callbacks = []
     loader = SimpleNamespace(
-        request=lambda f, cb: callbacks.append(cb),
+        request=lambda f, cb, owner=None: callbacks.append(cb),
         cancel=lambda f, cb: None,
+        prioritize=lambda *args: None,
     )
     grid = PhotoGrid(loader)
     cell = ThumbCell(grid)
@@ -36,39 +431,226 @@ def test_recycled_cell_ignores_outdated_thumbnail_callback():
     cell.unbind()
 
 
+def test_read_only_device_favorite_has_visible_noninteractive_heart():
+    from gi.repository import Gtk
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.photogrid import PhotoGrid, ThumbCell
+
+    loader = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        cancel=lambda *_args, **_kwargs: None,
+        prioritize=lambda *_args, **_kwargs: None,
+    )
+    asset = Asset(
+        "100APPLE/IMG_0001",
+        [SourceFile("/photo.jpg", "100APPLE/IMG_0001.JPG", "IMG_0001.JPG", 10, 0, "photo")],
+        extra={"favorite": True},
+    )
+    grid = PhotoGrid(
+        loader,
+        favorite_callback=lambda _asset: True,
+    )
+    cell = ThumbCell(grid)
+    cell.bind(asset, 150)
+
+    assert isinstance(cell.favorite_icon, Gtk.Image)
+    assert cell.favorite_icon.get_icon_name() == "heart-filled-symbolic"
+    assert cell.favorite_icon.get_visible()
+    cell.unbind()
+
+
+def test_hidden_device_thumbnail_uses_placeholder_without_loading():
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.photogrid import PhotoGrid, ThumbCell
+
+    requests = []
+    loader = SimpleNamespace(
+        request=lambda f, cb, owner=None: requests.append(f),
+        cancel=lambda *_args: None,
+        prioritize=lambda *_args: None,
+    )
+    asset = Asset(
+        "100APPLE/IMG_0003",
+        [SourceFile("/hidden.jpg", "100APPLE/IMG_0003.JPG", "IMG_0003.JPG", 10, 0, "photo")],
+        extra={"hidden": True},
+    )
+    cell = ThumbCell(PhotoGrid(loader, hide_hidden_thumbnails=True))
+
+    cell.bind(asset, 150)
+
+    assert requests == []
+    assert cell.picture.get_paintable() is None
+    assert cell.placeholder.get_visible()
+    assert cell.placeholder.get_icon_name() == "system-lock-screen-symbolic"
+    cell.unbind()
+
+
+def test_nonfavorite_thumbnail_has_no_heart():
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.photogrid import PhotoGrid, ThumbCell
+
+    loader = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        cancel=lambda *_args, **_kwargs: None,
+        prioritize=lambda *_args, **_kwargs: None,
+    )
+    asset = Asset(
+        "100APPLE/IMG_0002",
+        [SourceFile("/photo.jpg", "100APPLE/IMG_0002.JPG", "IMG_0002.JPG", 10, 0, "photo")],
+    )
+    cell = ThumbCell(PhotoGrid(loader, favorite_callback=lambda _asset: False))
+    cell.bind(asset, 150)
+
+    assert not cell.favorite_icon.get_visible()
+    cell.unbind()
+
+
+def test_preview_only_changes_favorite_after_user_toggle(monkeypatch, tmp_path):
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.preview import PreviewDialog
+
+    asset = Asset(
+        "lib:1",
+        [SourceFile("/photo.jpg", "photo.jpg", "photo.jpg", 10, 0, "photo")],
+        extra={"id": 1, "favorite": True},
+    )
+    favorite = True
+    changes = []
+
+    def toggle_favorite(_asset):
+        nonlocal favorite
+        favorite = not favorite
+        changes.append(_asset)
+
+    win = SimpleNamespace(
+        get_width=lambda: 1200,
+        get_height=lambda: 800,
+        loader=SimpleNamespace(peek=lambda _file: None),
+        cache_root=tmp_path,
+        is_favorite=lambda _asset: favorite,
+        can_edit_favorite=lambda _asset: True,
+        toggle_favorite=toggle_favorite,
+    )
+    monkeypatch.setattr("ios_photos.ui.preview.load_preview", lambda *_args: None)
+
+    dialog = PreviewDialog(win, [asset], asset)
+
+    assert dialog.favorite_btn.get_active()
+    assert changes == []
+    dialog.favorite_btn.set_active(False)
+    assert changes == [asset]
+    dialog._stop_video()
+
+
+def test_hidden_preview_requires_button_and_rearms_when_browsing(monkeypatch, tmp_path):
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.preview import PreviewDialog
+
+    first = Asset(
+        "hidden:1",
+        [SourceFile("/hidden-1.jpg", "hidden-1.jpg", "hidden-1.jpg", 10, 0, "photo")],
+        extra={"hidden": True},
+    )
+    second = Asset(
+        "hidden:2",
+        [SourceFile("/hidden-2.jpg", "hidden-2.jpg", "hidden-2.jpg", 10, 0, "photo")],
+        extra={"hidden": True},
+    )
+    requested = []
+    win = SimpleNamespace(
+        get_width=lambda: 1200,
+        get_height=lambda: 800,
+        loader=SimpleNamespace(peek=lambda _file: None),
+        cache_root=tmp_path,
+        is_favorite=lambda _asset: False,
+        can_edit_favorite=lambda _asset: False,
+    )
+    monkeypatch.setattr(
+        "ios_photos.ui.preview.load_preview",
+        lambda _root, file, _callback: requested.append(file),
+    )
+
+    dialog = PreviewDialog(win, [first, second], first)
+
+    assert requested == []
+    assert dialog.hidden_reveal_btn.get_visible()
+    assert not dialog.ext_btn.get_visible()
+    dialog.hidden_reveal_btn.emit("clicked")
+    assert requested == [first.display]
+    assert not dialog.hidden_reveal_btn.get_visible()
+
+    dialog.step(1)
+    assert requested == [first.display]
+    assert dialog.hidden_reveal_btn.get_visible()
+    dialog.hidden_reveal_btn.emit("clicked")
+    assert requested == [first.display, second.display]
+    dialog._stop_video()
+
+
+def test_preview_can_favorite_imported_library_asset(monkeypatch, tmp_path):
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.preview import PreviewDialog
+    from ios_photos.ui.window import MainWindow
+
+    asset = Asset(
+        "lib:7",
+        [SourceFile("/photo.jpg", "photo.jpg", "photo.jpg", 10, 0, "photo")],
+        extra={"id": 7, "favorite": False, "source_udid": "test-phone"},
+    )
+    saved = []
+    win = SimpleNamespace(
+        get_width=lambda: 1200,
+        get_height=lambda: 800,
+        loader=SimpleNamespace(peek=lambda _file: None),
+        cache_root=tmp_path,
+        library=SimpleNamespace(set_favorite=lambda *args: saved.append(args)),
+        library_changed=lambda: None,
+        rebuild_sidebar=lambda: None,
+    )
+    win.is_favorite = lambda item: MainWindow.is_favorite(win, item)
+    win.can_edit_favorite = lambda item: MainWindow.can_edit_favorite(win, item)
+    win.toggle_favorite = lambda item: MainWindow.toggle_favorite(win, item)
+    monkeypatch.setattr("ios_photos.ui.preview.load_preview", lambda *_args: None)
+
+    dialog = PreviewDialog(win, [asset], asset)
+
+    assert dialog.favorite_btn.get_sensitive()
+    dialog.favorite_btn.set_active(True)
+
+    assert asset.extra["favorite"] is True
+    assert saved == [(7, True)]
+    dialog._stop_video()
+
+
 def test_inflight_thumbnail_is_not_queued_twice_after_cancel(tmp_path):
     loader = ThumbLoader(tmp_path, workers=0)
-    file = SimpleNamespace(path="photo")
+    file = SimpleNamespace(path="photo", ftype="photo")
     first, second = [], []
     loader.request(file, first.append)
-    assert loader._stack.pop() is file  # Worker has started.
+    job = _take_job(loader)
+    assert job.file is file
     loader.cancel(file, first.append)
     loader.request(file, second.append)
-    assert loader._stack == []
     texture = object()
-    loader._deliver(file, texture)
+    loader._deliver(job, texture)
     assert first == [] and second == [texture]
     assert loader.request(file, first.append) is texture
     loader.stop()
 
 
-def test_thumbnail_failure_can_retry_after_cooldown(tmp_path, monkeypatch):
-    from ios_photos.ui import thumbloader
-
-    now = [10.]
-    monkeypatch.setattr(thumbloader.time, "monotonic", lambda: now[0])
+def test_thumbnail_failure_can_retry_immediately(tmp_path):
     loader = ThumbLoader(tmp_path, workers=0)
-    file = SimpleNamespace(path="photo")
+    file = SimpleNamespace(path="photo", ftype="photo")
     results = []
     loader.request(file, results.append)
-    loader._stack.pop()
-    loader._deliver(file, None)
+    loader._deliver(_take_job(loader), None)
     assert results == [None]
-    now[0] += 6
     loader.request(file, results.append)
-    assert loader._stack == [file]
-    loader._deliver(file, object())
-    assert file.path not in loader._failed
+    assert loader.queued_count() == 0
+    snapshot = loader.schedule([file], "device")
+    assert loader.progress(snapshot)["queued"] == 1
+    loader._deliver(_take_job(loader), object())
+    assert loader.progress(snapshot)["succeeded"] == 1
     loader.stop()
 
 

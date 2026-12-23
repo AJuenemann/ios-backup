@@ -26,7 +26,7 @@ def test_selection_controls_trash_action_and_visible_bar():
     view = SimpleNamespace(
         selection_label=SimpleNamespace(set_label=lambda text: None),
         selection_bar=SimpleNamespace(set_reveal_child=visibility.append),
-        actions=SimpleNamespace(lookup_action=lambda name: SimpleNamespace(set_enabled=states.append)),
+        actions=SimpleNamespace(lookup_action=lambda _name: SimpleNamespace(set_enabled=states.append)),
         win=SimpleNamespace(is_busy=lambda: False), _trashing=False,
     )
     library_view.LibraryView._on_selection(view, [])
@@ -35,6 +35,148 @@ def test_selection_controls_trash_action_and_visible_bar():
     library_view.LibraryView._on_selection(view, [object()])
     assert states == [False, True, False]
     assert visibility == [False, True, True]
+
+
+def test_library_photo_double_click_opens_preview():
+    from gi.repository import Gdk, Gtk
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.photogrid import ThumbCell
+
+    loader = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        cancel=lambda *_args, **_kwargs: None,
+        prioritize=lambda *_args, **_kwargs: None,
+    )
+    asset = Asset(
+        "lib:1",
+        [SourceFile("/photo.jpg", "photo.jpg", "photo.jpg", 10, 0, "photo")],
+        extra={"id": 1},
+    )
+    previously_selected = Asset(
+        "lib:2",
+        [SourceFile("/other.jpg", "other.jpg", "other.jpg", 10, 0, "photo")],
+        extra={"id": 2},
+    )
+    opened = []
+    win = SimpleNamespace(
+        config=SimpleNamespace(get=lambda _key: None),
+        loader=loader,
+        zoom=150,
+        make_window_controls=Gtk.Box,
+        make_zoom_scale=Gtk.Box,
+        set_zoom=lambda _size: None,
+        is_favorite=lambda _asset: False,
+        is_busy=lambda: False,
+        library=None,
+        library_path="/tmp/library",
+        import_views={},
+        open_preview=lambda assets, current: opened.append((assets, current)),
+    )
+    view = library_view.LibraryView(win, "library")
+    view.grid.order = [previously_selected, asset]
+    view.grid._pos = {a.key: i for i, a in enumerate(view.grid.order)}
+    view.grid.selected = {previously_selected.key}
+    view.grid.anchor = previously_selected.key
+    cell = ThumbCell(view.grid)
+    cell.bind(asset, 150)
+    view.grid.pick = lambda *_args: cell
+    view.grid.compute_point = lambda _target, point: (True, point)
+    gesture = SimpleNamespace(
+        get_current_button=lambda: Gdk.BUTTON_PRIMARY,
+        get_current_event_state=lambda: Gdk.ModifierType(0),
+        set_state=lambda _state: None,
+    )
+
+    view.grid._on_grid_pressed(gesture, 1, 0, 0)
+    cell.unbind()
+    cell.bind(asset, 150)
+    view.grid._on_grid_pressed(gesture, 2, 0, 0)
+
+    assert opened == [([previously_selected, asset], asset)]
+    assert view.grid.selected == {previously_selected.key}
+    assert view.grid.anchor == previously_selected.key
+    cell.unbind()
+
+
+def test_shared_grid_double_click_preserves_selection():
+    from gi.repository import Gdk
+    from ios_photos.media.scanner import Asset, SourceFile
+    from ios_photos.ui.photogrid import PhotoGrid, ThumbCell
+
+    loader = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        cancel=lambda *_args, **_kwargs: None,
+        prioritize=lambda *_args, **_kwargs: None,
+    )
+    asset = Asset(
+        "100APPLE/IMG_0001",
+        [SourceFile("/photo.jpg", "IMG_0001.JPG", "IMG_0001.JPG", 10, 0, "photo")],
+    )
+    previously_selected = Asset(
+        "100APPLE/IMG_0002",
+        [SourceFile("/other.jpg", "IMG_0002.JPG", "IMG_0002.JPG", 10, 0, "photo")],
+    )
+    grid = PhotoGrid(loader)
+    grid.order = [previously_selected, asset]
+    grid._pos = {a.key: i for i, a in enumerate(grid.order)}
+    grid.selected = {previously_selected.key}
+    grid.anchor = previously_selected.key
+    opened = []
+    grid.on_activate = opened.append
+    cell = ThumbCell(grid)
+    cell.bind(asset, 150)
+    grid.pick = lambda *_args: cell
+    grid.compute_point = lambda _target, point: (True, point)
+    gesture = SimpleNamespace(
+        get_current_button=lambda: Gdk.BUTTON_PRIMARY,
+        get_current_event_state=lambda: Gdk.ModifierType(0),
+        set_state=lambda _state: None,
+    )
+
+    grid._on_grid_pressed(gesture, 1, 0, 0)
+    cell.unbind()
+    cell.bind(asset, 150)
+    grid._on_grid_pressed(gesture, 2, 0, 0)
+
+    assert grid.selected == {previously_selected.key}
+    assert grid.anchor == previously_selected.key
+    assert opened == [asset]
+    cell.unbind()
+
+
+def test_closing_preview_preserves_grid_selection(monkeypatch):
+    preview_asset = object()
+    selected = {"first", "second"}
+    calls = []
+    dialogs = []
+
+    class PreviewDialog:
+        def __init__(self, _win, _assets, asset):
+            self.asset = asset
+            dialogs.append(self)
+
+        def connect(self, _signal, callback):
+            self.closed = callback
+
+        def present(self, _win):
+            pass
+
+    monkeypatch.setattr(window, "PreviewDialog", PreviewDialog)
+    grid = SimpleNamespace(
+        selected=selected,
+        refresh_states=lambda: calls.append("refresh"),
+        select_only=lambda _asset: pytest.fail("preview must not replace the selection"),
+        scroll_to_asset=lambda asset: calls.append(("scroll", asset)),
+        grab_focus=lambda: calls.append("focus"),
+    )
+    page = SimpleNamespace(grid=grid)
+    win = SimpleNamespace(split=SimpleNamespace(get_content=lambda: page))
+
+    window.MainWindow.open_preview(win, [preview_asset], preview_asset)
+    dialogs[0].closed(dialogs[0])
+
+    assert grid.selected == selected
+    assert calls == ["refresh", ("scroll", preview_asset), "focus"]
 
 
 def test_trash_dialog_receives_file_progress_and_cancel_event(monkeypatch):
@@ -151,7 +293,7 @@ def test_window_select_all_accelerator_does_not_need_grid_focus(monkeypatch):
 def test_window_select_all_only_selects_ready_import_grid(monkeypatch, visible):
     selected = []
     page = SimpleNamespace(
-        grid=SimpleNamespace(select_all=lambda: selected.append(True)),
+        select_all=lambda: selected.append(True),
         stack=SimpleNamespace(get_visible_child_name=lambda: visible),
     )
     monkeypatch.setattr(window, "LibraryView", type("OtherPage", (), {}))

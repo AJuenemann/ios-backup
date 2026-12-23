@@ -11,6 +11,7 @@ MODES = [("years", "Jahre"), ("months", "Monate"), ("days", "Tage"), ("all", "Al
 
 SOURCES = {
     "library": ("Mediathek", {}),
+    "favorites": ("Favoriten", {"favorite": True}),
     "videos": ("Videos", {"kind": "video"}),
     "live": ("Live Photos", {"kind": "live"}),
     "raw": ("RAW", {"raw": True}),
@@ -23,7 +24,7 @@ SOURCES = {
 class Card(Gtk.FlowBoxChild):
     """Große Kachel für Jahres-/Monatsübersicht."""
 
-    def __init__(self, loader, title, subtitle, asset, payload):
+    def __init__(self, loader, title, subtitle, asset, payload, favorite_callback=None):
         super().__init__()
         self.payload = payload
         self.loader = loader
@@ -49,6 +50,14 @@ class Card(Gtk.FlowBoxChild):
         caption.append(t)
         caption.append(s)
         overlay.add_overlay(caption)
+        favorite = Gtk.Image(
+            icon_name="heart-filled-symbolic",
+            halign=Gtk.Align.END,
+            valign=Gtk.Align.START,
+            visible=bool(favorite_callback(asset)) if favorite_callback else False,
+        )
+        favorite.add_css_class("card-favorite")
+        overlay.add_overlay(favorite)
         self.set_child(overlay)
         f = asset.display
         tex = loader.request(f, self._on_tex)
@@ -81,7 +90,7 @@ class LibraryView(Adw.NavigationPage):
 
         self.toolbar = Adw.ToolbarView()
         self.set_child(self.toolbar)
-        header = Adw.HeaderBar()
+        header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
         self.window_title = Adw.WindowTitle(title=title)
         if source_id == "library":
             self.toggle = Adw.ToggleGroup()
@@ -100,6 +109,7 @@ class LibraryView(Adw.NavigationPage):
         self.menu.append("Alle auswählen", "lib.select-all")
         menu_btn = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=self.menu,
                                   tooltip_text="Weitere Optionen")
+        header.pack_end(win.make_window_controls())
         header.pack_end(menu_btn)
         header.pack_end(Gtk.Button(label="Alle auswählen", action_name="lib.select-all",
                                    tooltip_text="Alle angezeigten Objekte auswählen (Strg+A)"))
@@ -112,7 +122,10 @@ class LibraryView(Adw.NavigationPage):
         self.toolbar.add_top_bar(self.banner)
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        self.grid = PhotoGrid(win.loader)
+        self.grid = PhotoGrid(
+            win.loader,
+            favorite_callback=win.is_favorite,
+        )
         self.grid.set_zoom(win.zoom)
         self.grid.zoom_changed = win.set_zoom
         self.grid.on_activate = lambda a: win.open_preview(self.grid.order, a)
@@ -183,7 +196,27 @@ class LibraryView(Adw.NavigationPage):
         query = dict(self.query)
 
         def work():
-            return lib.query(**query), (lib.imports() if self.source_id == "imports" else None)
+            assets = lib.query(**query)
+            imports = lib.imports() if self.source_id == "imports" else None
+            if self.source_id == "favorites":
+                seen = {
+                    (
+                        asset.primary.name,
+                        asset.primary.size,
+                        asset.primary.mtime,
+                    )
+                    for asset in assets
+                }
+                for view in self.win.import_views.values():
+                    for asset in view.assets or []:
+                        if not self.win.is_favorite(asset):
+                            continue
+                        primary = asset.primary
+                        fingerprint = (primary.name, primary.size, primary.mtime)
+                        if fingerprint not in seen:
+                            assets.append(asset)
+                            seen.add(fingerprint)
+            return assets, imports
 
         def done(res):
             self.assets, self.import_list = res
@@ -269,10 +302,11 @@ class LibraryView(Adw.NavigationPage):
             items = groups[key]
             pick = items[len(items) // 2]
             if self.mode == "years":
-                card = Card(self.win.loader, str(key), fmt_count(len(items)), pick, key)
+                card = Card(self.win.loader, str(key), fmt_count(len(items)), pick, key,
+                            self.win.is_favorite)
             else:
                 card = Card(self.win.loader, MONTHS[key[1] - 1], f"{key[0]} · {fmt_count(len(items))}",
-                            pick, key)
+                            pick, key, self.win.is_favorite)
             self.flow.append(card)
         self.stack.set_visible_child_name("cards")
         GLib.idle_add(self._cards_to_bottom)

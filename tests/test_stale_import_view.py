@@ -1,5 +1,6 @@
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -86,6 +87,38 @@ def test_show_view_refreshes_existing_device_view(monkeypatch):
     assert refreshes == [True]
     MainWindow.show_view(win, "library")
     assert refreshes == [True]
+
+
+def test_initial_view_is_shown_without_selection_signal():
+    calls = []
+    win = SimpleNamespace(
+        _current_id=None,
+        show_view=calls.append,
+    )
+    MainWindow.show_initial_view(win)
+    assert calls == ["library"]
+
+    calls.clear()
+    win._current_id = "library"
+    MainWindow.show_initial_view(win)
+    assert calls == []
+
+
+def test_main_headerbars_request_native_window_buttons():
+    window_source = (Path(__file__).resolve().parents[1] / "ios_photos/ui/window.py").read_text()
+    library_source = (Path(__file__).resolve().parents[1] / "ios_photos/ui/library_view.py").read_text()
+    import_source = (Path(__file__).resolve().parents[1] / "ios_photos/ui/import_view.py").read_text()
+
+    assert "self.set_decorated(True)" in window_source
+    assert "make_window_controls" in window_source
+    assert "make_window_controls()" in library_source
+    assert "make_window_controls()" in import_source
+
+
+def test_device_view_has_no_permanent_filter_banner():
+    import_source = (Path(__file__).resolve().parents[1] / "ios_photos/ui/import_view.py").read_text()
+
+    assert "Kein Lösch-/Ausblendefilter" not in import_source
 
 
 def test_window_focus_refreshes_device_page_without_preview(monkeypatch):

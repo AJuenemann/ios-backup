@@ -231,9 +231,224 @@ def test_thumbnails(phone, tmp_path):
     heic = tmp_path / "x.heic"
     Image.new("RGB", (400, 300), (10, 20, 30)).save(heic, format="HEIF")
     assert pillow_heif
-    for p in (phone / "DCIM/100APPLE/IMG_0001.JPG", phone / "DCIM/100APPLE/IMG_0003.MOV", heic):
+    for p in (phone / "DCIM/100APPLE/IMG_0001.JPG", heic):
         out = get_thumbnail(str(tmp_path / "cache"), str(p), size=100)
         assert Image.open(out).size[0] <= 100
+
+
+def test_heic_does_not_use_embedded_preview(tmp_path, monkeypatch):
+    from PIL import Image
+    from ios_photos.media import thumbnails
+    heic = tmp_path / "sample.heic"
+    Image.new("RGB", (200, 120), (20, 40, 80)).save(heic, format="HEIF")
+    preview = tmp_path / "preview.jpg"
+    Image.new("RGB", (20, 20), (200, 30, 40)).save(preview)
+    monkeypatch.setattr(thumbnails.subprocess, "run",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(
+                            AssertionError("HEIC darf keine EXIF-Vorschau abfragen")))
+    image = thumbnails.open_image(str(heic), 100)
+    assert image.size == (200, 120)
+
+
+@pytest.mark.parametrize("extension,format", [(".jpg", "JPEG"), (".heic", "HEIF")])
+def test_photo_decoder_opens_source_directly_without_buffering(tmp_path, monkeypatch, extension, format):
+    from PIL import Image
+    from ios_photos.media import thumbnails
+
+    source = tmp_path / f"source{extension}"
+    Image.new("RGB", (200, 120), (20, 40, 80)).save(source, format=format)
+    original_open = Image.open
+    opened = []
+
+    def track_open(file, *args, **kwargs):
+        opened.append(file)
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(thumbnails.Image, "open", track_open)
+
+    thumbnails.open_image(str(source), 100)
+
+    assert opened == [str(source)]
+
+
+def test_jpeg_orientation_is_applied_without_copying(tmp_path):
+    from PIL import Image
+    from ios_photos.media.thumbnails import open_image
+
+    source = tmp_path / "oriented.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (200, 120), (20, 40, 80)).save(source, exif=exif)
+
+    image = open_image(str(source), 300)
+
+    assert image.size == (120, 200)
+
+
+def test_jpeg_does_not_use_embedded_preview(tmp_path, monkeypatch):
+    from PIL import Image
+    from ios_photos.media import thumbnails
+    source = tmp_path / "sample.jpg"
+    Image.new("RGB", (200, 120), (10, 90, 170)).save(source)
+    monkeypatch.setattr(thumbnails.subprocess, "run",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(
+                            AssertionError("JPEG darf keine EXIF-Vorschau abfragen")))
+    image = thumbnails.open_image(str(source), 100)
+    assert image.size == (200, 120)
+
+
+def test_concurrent_source_reads_use_consistent_snapshots(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+    from ios_photos.media import thumbnails
+
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (40, 30), (10, 30, 200)).save(source)
+    monkeypatch.setattr(thumbnails, "_IFUSE_ROOT", str(tmp_path) + os.sep)
+    original_transpose = thumbnails.ImageOps.exif_transpose
+    active_decodes = [0]
+    lock = threading.Lock()
+
+    def concurrent_decode(image, in_place=False):
+        with lock:
+            active_decodes[0] += 1
+            corrupted = active_decodes[0] > 1
+        time.sleep(0.01)
+        try:
+            if corrupted:
+                return Image.new("RGB", image.size, (0, 255, 0))
+            return original_transpose(image, in_place=in_place)
+        finally:
+            with lock:
+                active_decodes[0] -= 1
+
+    monkeypatch.setattr(thumbnails.ImageOps, "exif_transpose", concurrent_decode)
+    ready = threading.Barrier(8)
+
+    def decode(_):
+        ready.wait()
+        return thumbnails.open_image(str(source), 100).getpixel((0, 0))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        colors = list(pool.map(decode, range(8)))
+
+    assert all(blue > red * 2 and blue > green * 2 for red, green, blue in colors)
+
+
+def test_video_thumbnail_prefers_embedded_preview(phone, tmp_path, monkeypatch):
+    from ios_photos.media import thumbnails
+    video = phone / "DCIM/100APPLE/IMG_0003.MOV"
+    preview = tmp_path / "preview.jpg"
+    preview.write_bytes(b"")
+    from PIL import Image
+    Image.new("RGB", (200, 120), (30, 60, 90)).save(preview)
+
+    monkeypatch.setattr(thumbnails.shutil, "which", lambda name: "/usr/bin/exiftool")
+    monkeypatch.setattr(thumbnails.subprocess, "run",
+                        lambda *args, **kwargs: type("P", (), {
+                            "stdout": preview.read_bytes()
+                        })())
+    out = thumbnails.get_thumbnail(str(tmp_path / "cache"), str(video), size=100)
+    assert Image.open(out).size[0] <= 100
+
+
+def test_video_thumbnail_decodes_first_frame_without_embedded_preview(phone, tmp_path, monkeypatch):
+    from ios_photos.media import thumbnails
+    video = phone / "DCIM/100APPLE/IMG_0003.MOV"
+    from PIL import Image
+
+    class Frame:
+        rotation = 0
+
+        def to_image(self):
+            return Image.new("RGB", (200, 120), (30, 60, 90))
+
+    class Container:
+        streams = SimpleNamespace(video=[SimpleNamespace(thread_type="AUTO")])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def decode(self, _stream):
+            assert _stream.thread_type == "SLICE"
+            yield Frame()
+
+    monkeypatch.setattr(thumbnails, "av", SimpleNamespace(open=lambda path: Container()))
+    monkeypatch.setattr(thumbnails.shutil, "which", lambda name: None)
+    out = thumbnails.get_thumbnail(str(tmp_path / "cache"), str(video), size=100)
+    with Image.open(out) as thumb:
+        thumb.load()
+        assert thumb.size[0] <= 100
+
+
+def test_thumbnail_cache_version_invalidates_old_artifacts(phone, tmp_path):
+    from ios_photos.media import thumbnails
+    source = phone / "DCIM/100APPLE/IMG_0001.JPG"
+    st = source.stat()
+    old_key = thumbnails.cache_path(
+        str(tmp_path / "cache"), str(source), 100, st.st_mtime, st.st_size)
+    thumbnails.THUMBNAIL_VERSION += 1
+    new_key = thumbnails.cache_path(
+        str(tmp_path / "cache"), str(source), 100, st.st_mtime, st.st_size)
+    assert old_key != new_key
+
+
+def test_thumbnail_cache_key_uses_full_mtime(tmp_path):
+    from ios_photos.media import thumbnails
+    one = thumbnails.cache_path("/cache", "/photo.jpg", 100, 1760000000.001, 1234)
+    two = thumbnails.cache_path("/cache", "/photo.jpg", 100, 1760000000.002, 1234)
+    assert one != two
+
+
+def test_corrupt_thumbnail_cache_is_removed(phone, tmp_path):
+    from PIL import Image
+    from ios_photos.media import thumbnails
+    source = phone / "DCIM/100APPLE/IMG_0001.JPG"
+    st = source.stat()
+    dest = thumbnails.cache_path(
+        str(tmp_path / "cache"), str(source), 100, st.st_mtime, st.st_size)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    Path(dest).write_bytes(b"not a jpeg")
+    repaired = thumbnails.get_thumbnail(
+        str(tmp_path / "cache"), str(source), 100, st.st_mtime, st.st_size)
+    assert repaired == dest
+    assert Image.open(repaired).size[0] <= 100
+
+
+def test_truncated_jpeg_is_rejected(tmp_path):
+    from PIL import Image
+    from ios_photos.media.thumbnails import open_image
+    source = tmp_path / "truncated.jpg"
+    full = tmp_path / "full.jpg"
+    Image.new("RGB", (200, 120), (30, 60, 90)).save(full)
+    data = full.read_bytes()
+    source.write_bytes(data[:len(data) // 2])
+    try:
+        open_image(str(source), 100)
+    except (OSError, ValueError):
+        pass
+    else:
+        raise AssertionError("Abgeschnittenes JPEG darf keine Vorschau erzeugen")
+
+
+def test_decoded_thumbnail_is_reencoded_and_validated(tmp_path, monkeypatch):
+    from PIL import Image
+    from ios_photos.media import thumbnails
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (200, 120), (50, 100, 150)).save(source)
+    monkeypatch.setattr(thumbnails.shutil, "which", lambda name: None)
+    dest = thumbnails.make_thumbnail(
+        str(source), str(tmp_path / "thumb.jpg"), size=100)
+    with Image.open(dest) as thumb:
+        thumb.load()
+        assert thumb.size[0] <= 100
+        assert thumb.size[1] <= 100
+
+
 
 
 def test_scan_tree_skips_hidden(tmp_path):

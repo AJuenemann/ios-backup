@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS assets (
     duration REAL,
     width INTEGER,
     height INTEGER,
+    favorite INTEGER DEFAULT 0,
     imported_at TEXT,
     import_id INTEGER REFERENCES imports(id) ON DELETE SET NULL,
     legacy INTEGER DEFAULT 0,
@@ -110,6 +111,8 @@ class Library:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(assets)")}
         if "hidden" not in cols:
             self.db.execute("ALTER TABLE assets ADD COLUMN hidden INTEGER DEFAULT 0")
+        if "favorite" not in cols:
+            self.db.execute("ALTER TABLE assets ADD COLUMN favorite INTEGER DEFAULT 0")
 
     # ---------------------------------------------------------------- allgemein
     def close(self):
@@ -192,14 +195,22 @@ class Library:
                 existing_udid = row[0] if row else None
                 if source_udid and existing_udid != source_udid:
                     asset_id = None
+                elif source_udid and existing_udid == source_udid:
+                    self.db.execute(
+                        "UPDATE assets SET favorite=? WHERE id=?",
+                        (int(bool(asset.extra.get("favorite"))), asset_id),
+                    )
+                elif asset.extra.get("favorite"):
+                    self.db.execute("UPDATE assets SET favorite=1 WHERE id=?", (asset_id,))
             if asset_id is None:
                 cur = self.db.execute(
                     "INSERT INTO assets (kind, raw, screenshot, edited, taken_at, duration, width, height,"
-                    " imported_at, import_id, legacy, source_udid, hidden)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " favorite, imported_at, import_id, legacy, source_udid, hidden)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         asset.kind, int(asset.raw), int(asset.screenshot), int(asset.edited),
                         asset.sort_date.isoformat(), asset.duration, asset.width, asset.height,
+                        int(bool(asset.extra.get("favorite"))),
                         datetime.now().isoformat(timespec="seconds"), import_id, int(legacy), source_udid,
                         int(bool(asset.extra.get("hidden"))),
                     ),
@@ -465,7 +476,7 @@ class Library:
 
     # ------------------------------------------------------------- Abfragen
     def query(self, kind=None, raw=None, screenshot=None, album_id=None, import_id=None,
-              hidden=None):
+              hidden=None, favorite=None):
         """Liefert Asset-Objekte (Status 'imported') aufsteigend nach Aufnahmedatum."""
         where, args = ["EXISTS (SELECT 1 FROM files mf WHERE mf.asset_id = a.id AND mf.ftype != 'sidecar')"], []
         if hidden == "all":
@@ -483,6 +494,8 @@ class Library:
             where.append("a.raw = 1")
         if screenshot:
             where.append("a.screenshot = 1")
+        if favorite:
+            where.append("a.favorite = 1")
         if album_id is not None:
             where.append("a.id IN (SELECT asset_id FROM album_assets WHERE album_id = ?)")
             args.append(album_id)
@@ -491,7 +504,8 @@ class Library:
             args.append(import_id)
         sql = (
             "SELECT a.id, a.kind, a.raw, a.screenshot, a.edited, a.taken_at, a.duration, a.width,"
-            " a.height, a.import_id, f.rel, f.size, f.mtime, f.ftype, f.variant"
+            " a.height, a.favorite, a.import_id, a.source_udid,"
+            " f.rel, f.size, f.mtime, f.ftype, f.variant"
             " FROM assets a JOIN files f ON f.asset_id = a.id"
         )
         if where:
@@ -500,14 +514,18 @@ class Library:
         with self._lock:
             rows = self.db.execute(sql, args).fetchall()
         assets, by_id = [], {}
-        for (aid, kind_, raw_, shot, edited, taken, dur, w, h, imp, rel, size, mtime, ftype, variant) in rows:
+        for (aid, kind_, raw_, shot, edited, taken, dur, w, h, favorite_, imp, source_udid,
+             rel, size, mtime, ftype, variant) in rows:
             a = by_id.get(aid)
             if a is None:
                 a = Asset(
                     key=f"lib:{aid}", files=[], kind=kind_, raw=bool(raw_), screenshot=bool(shot),
                     edited=bool(edited), date=datetime.fromisoformat(taken) if taken else None,
                     duration=dur, width=w, height=h, status="imported",
-                    extra={"id": aid, "import_id": imp},
+                    extra={
+                        "id": aid, "import_id": imp, "favorite": bool(favorite_),
+                        "source_udid": source_udid,
+                    },
                 )
                 by_id[aid] = a
                 assets.append(a)
@@ -536,7 +554,29 @@ class Library:
                                 " AND f.ftype!='sidecar')").fetchone()[0],
                 "hidden": q("SELECT COUNT(*) FROM assets a WHERE hidden=1 AND EXISTS (SELECT 1 FROM files f"
                             " WHERE f.asset_id=a.id AND f.ftype!='sidecar')").fetchone()[0],
+                "favorites": q("SELECT COUNT(*) FROM assets a WHERE favorite=1 AND hidden=0"
+                               " AND EXISTS (SELECT 1 FROM files f"
+                               " WHERE f.asset_id=a.id AND f.ftype!='sidecar')").fetchone()[0],
             }
+
+    def set_favorite(self, asset_id, favorite):
+        with self._lock:
+            self.db.execute(
+                "UPDATE assets SET favorite=? WHERE id=?",
+                (1 if favorite else 0, asset_id),
+            )
+            self.db.commit()
+
+    def sync_favorites(self, favorites):
+        with self._lock:
+            self.db.executemany(
+                "UPDATE assets SET favorite=? WHERE id=? AND favorite!=?",
+                [
+                    (int(bool(favorite)), asset_id, int(bool(favorite)))
+                    for asset_id, favorite in favorites.items()
+                ],
+            )
+            self.db.commit()
 
     def all_rels(self):
         with self._lock:

@@ -13,7 +13,7 @@ gi.require_version("Gdk", "4.0")
 
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
-from .config import APP_ICON, APP_ID, APP_NAME, Config, autostart_file  # noqa: E402
+from .config import APP_ICON, APP_ID, APP_NAME, app_version, Config, autostart_file  # noqa: E402
 from .device.monitor import DeviceMonitor  # noqa: E402
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -56,6 +56,8 @@ class Application(Adw.Application):
                              "Im Hintergrund auf angeschlossene iPhones warten", None)
         self.add_main_option("fake-device", 0, GLib.OptionFlags.NONE, GLib.OptionArg.FILENAME_ARRAY,
                              "Ordner als simuliertes iPhone anzeigen (zum Testen)", "ORDNER")
+        self.add_main_option("screenshot", 0, GLib.OptionFlags.NONE, GLib.OptionArg.FILENAME,
+                             "Gerendertes Hauptfenster als PNG speichern und beenden", "DATEIPFAD")
 
     # ---------------------------------------------------------------- Start
     def do_startup(self):
@@ -81,6 +83,8 @@ class Application(Adw.Application):
         options = cmdline.get_options_dict()
         fv = options.lookup_value("fake-device", None)
         fake = [os.fsdecode(p) for p in fv.get_bytestring_array()] if fv else []
+        screenshot = options.lookup_value("screenshot", None)
+        self.screenshot_path = os.fsdecode(screenshot.get_bytestring()) if screenshot else None
         opts = options.end().unpack()
         if self.monitor is None:
             self.monitor = DeviceMonitor(self._devices_changed_thread, fake_dirs=fake)
@@ -102,6 +106,22 @@ class Application(Adw.Application):
             if self.devices:
                 self.window.on_devices_changed(self.devices)
         self.window.present()
+        if getattr(self, "screenshot_path", None):
+            GLib.timeout_add(1500, self._capture_screenshot)
+
+    def _capture_screenshot(self):
+        import gi
+        gi.require_version("Gsk", "4.0")
+        from gi.repository import Gsk, Gtk
+        snapshot = Gtk.Snapshot()
+        Gtk.Widget.snapshot(self.window, snapshot)
+        node = snapshot.to_node()
+        renderer = Gsk.Renderer.new_for_surface(self.window.get_surface())
+        texture = renderer.render_texture(node, None)
+        texture.save_to_png(self.screenshot_path)
+        print(f"Screenshot gespeichert: {self.screenshot_path}", flush=True)
+        self.quit()
+        return False
 
     def do_shutdown(self):
         if self.monitor is not None:
@@ -160,6 +180,7 @@ class Application(Adw.Application):
 
 
 def main(argv=None):
+    print(f"{APP_NAME} {app_version()}", flush=True)
     app = Application()
     return app.run(argv if argv is not None else sys.argv)
 

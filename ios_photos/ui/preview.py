@@ -45,15 +45,31 @@ class PreviewDialog(Adw.Dialog):
         self.live_btn.add_css_class("live-button")
         self.live_btn.connect("toggled", self._on_live)
         header.pack_start(self.live_btn)
-        ext = Gtk.Button(icon_name="document-open-symbolic", tooltip_text="Mit Standardprogramm öffnen")
-        ext.connect("clicked", lambda *_: self._open_external())
-        header.pack_end(ext)
+        self.favorite_btn = Gtk.ToggleButton(
+            icon_name="heart-filled-symbolic",
+            tooltip_text="Favorit",
+        )
+        self.favorite_btn.add_css_class("preview-favorite")
+        self._favorite_handler = self.favorite_btn.connect("toggled", self._on_favorite)
+        header.pack_start(self.favorite_btn)
+        self.ext_btn = Gtk.Button(icon_name="document-open-symbolic",
+                                  tooltip_text="Mit Standardprogramm öffnen")
+        self.ext_btn.connect("clicked", lambda *_: self._open_external())
+        header.pack_end(self.ext_btn)
         tv.add_top_bar(header)
 
         self.overlay = Gtk.Overlay()
         self.overlay.add_css_class("preview-stage")
         self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True)
         self.overlay.set_child(self.picture)
+        self.hidden_reveal_btn = Gtk.Button(
+            label="Ausgeblendetes Objekt anzeigen",
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+        )
+        self.hidden_reveal_btn.add_css_class("pill")
+        self.hidden_reveal_btn.connect("clicked", self._reveal_hidden)
+        self.overlay.add_overlay(self.hidden_reveal_btn)
         self.video = Gtk.Video(autoplay=True, visible=False)
         self.overlay.add_overlay(self.video)
         self.spinner = Adw.Spinner(width_request=32, height_request=32, halign=Gtk.Align.CENTER,
@@ -125,16 +141,51 @@ class PreviewDialog(Adw.Dialog):
         self.info.set_label("  ·  ".join(parts))
         self.live_btn.set_visible(a.kind == "live" and can_play_video())
         self.live_btn.set_active(False)
+        self._update_favorite_button()
 
+        hidden = bool(a.extra.get("hidden"))
+        self.picture.set_paintable(None)
+        self.hidden_reveal_btn.set_visible(hidden)
+        self.live_btn.set_visible(not hidden and a.kind == "live" and can_play_video())
+        self.ext_btn.set_visible(not hidden)
+        self.spinner.set_visible(False)
+        if hidden:
+            return
+        self._load_current_preview()
+
+    def _reveal_hidden(self, _button):
+        self.hidden_reveal_btn.set_visible(False)
+        self.ext_btn.set_visible(True)
+        self.live_btn.set_visible(self.asset.kind == "live" and can_play_video())
+        self._load_current_preview()
+
+    def _load_current_preview(self):
+        a = self.asset
+        self.spinner.set_visible(True)
         tex = self.win.loader.peek(a.display)
         self.picture.set_paintable(tex)
-        self.spinner.set_visible(True)
         load_preview(self.win.cache_root, a.display, self._on_preview)
         if a.kind == "video":
             if can_play_video():
                 self._play(a.display.path, loop=False)
             else:
                 self.notice.set_visible(True)
+
+    def _update_favorite_button(self):
+        favorite = self.win.is_favorite(self.asset)
+        self.favorite_btn.handler_block(self._favorite_handler)
+        self.favorite_btn.set_active(favorite)
+        self.favorite_btn.handler_unblock(self._favorite_handler)
+        if favorite:
+            self.favorite_btn.add_css_class("favorite-active")
+        else:
+            self.favorite_btn.remove_css_class("favorite-active")
+        editable = self.win.can_edit_favorite(self.asset)
+        self.favorite_btn.set_sensitive(editable)
+        self.favorite_btn.set_tooltip_text(
+            ("Aus Favoriten entfernen" if favorite else "Zu Favoriten hinzufügen")
+            if editable else "Favorit wird vom iPhone verwaltet"
+        )
 
     def _on_preview(self, f, tex):
         if f is not self.asset.display:
@@ -174,6 +225,14 @@ class PreviewDialog(Adw.Dialog):
     def _open_external(self):
         f = self.asset.display
         Gtk.FileLauncher.new(Gio.File.new_for_path(f.path)).launch(self.win, None, None)
+
+    def _on_favorite(self, button):
+        if not self.win.can_edit_favorite(self.asset):
+            return
+        active = button.get_active()
+        if active != self.win.is_favorite(self.asset):
+            self.win.toggle_favorite(self.asset)
+        self._update_favorite_button()
 
     def _on_key(self, _c, keyval, _code, _state):
         if keyval in (Gdk.KEY_Left, Gdk.KEY_Up):

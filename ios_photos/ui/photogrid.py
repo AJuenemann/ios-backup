@@ -68,8 +68,14 @@ class ThumbCell(Gtk.Widget):
         self.raw_label.add_css_class("thumb-tag")
         self.edit_icon = Gtk.Image(icon_name="document-edit-symbolic")
         self.edit_icon.set_tooltip_text("Bearbeitet")
+        self.favorite_icon = Gtk.Image(
+            icon_name="heart-filled-symbolic",
+            tooltip_text="Favorit",
+        )
+        self.favorite_icon.add_css_class("thumb-favorite")
         for w in (self.live_icon, self.raw_label, self.edit_icon):
             self.badge_tl.append(w)
+        self.badge_tl.append(self.favorite_icon)
         self.overlay.add_overlay(self.badge_tl)
 
         self.video_box = Gtk.Box(spacing=4, halign=Gtk.Align.END, valign=Gtk.Align.END)
@@ -84,9 +90,13 @@ class ThumbCell(Gtk.Widget):
         self.check.add_css_class("thumb-check")
         self.overlay.add_overlay(self.check)
 
-        click = Gtk.GestureClick(button=0)
-        click.connect("pressed", self._on_pressed)
-        self.add_controller(click)
+        self.failure = Gtk.Image(
+            icon_name="dialog-warning-symbolic",
+            halign=Gtk.Align.END,
+            valign=Gtk.Align.START,
+        )
+        self.failure.add_css_class("thumb-failure")
+        self.overlay.add_overlay(self.failure)
 
     def do_dispose(self):
         self.unbind()
@@ -125,16 +135,23 @@ class ThumbCell(Gtk.Widget):
         if asset.kind == "video":
             self.duration.set_label(fmt_duration(asset.duration) if asset.duration else "")
         self.update_state()
-        f = asset.display
         self.picture.set_paintable(None)
+        self.placeholder.set_from_icon_name("image-x-generic-symbolic")
+        self.placeholder.set_tooltip_text(None)
         self.placeholder.set_visible(True)
+        if self.grid.hide_hidden_thumbnails and asset.extra.get("hidden"):
+            self.placeholder.set_from_icon_name("system-lock-screen-symbolic")
+            self.placeholder.set_tooltip_text("Ausgeblendet")
+            return
+        f = asset.display
+
         def cb(tex):
             if self._texture_cb == (f, cb):
                 return self._on_texture(tex)
             return False
 
         self._texture_cb = (f, cb)
-        tex = self.grid.loader.request(f, cb)
+        tex = self.grid.loader.request(f, cb, owner=self.grid.loader_owner)
         if tex is not None:
             self._texture_cb = None
             self._on_texture(tex)
@@ -162,6 +179,15 @@ class ThumbCell(Gtk.Widget):
         a = self.asset
         if a is None:
             return
+        is_favorite = bool(self.grid.favorite_callback(a)) if getattr(self.grid, "favorite_callback", None) else False
+        self.favorite_icon.set_visible(is_favorite)
+        self.badge_tl.set_visible(
+            is_favorite or a.kind == "live" or a.raw
+            or (a.edited and self.grid.show_edit_badge)
+        )
+        reason = self.grid.failure_reason(a) if getattr(self.grid, "failure_reason", None) else None
+        self.failure.set_visible(bool(reason))
+        self.failure.set_tooltip_text(reason or None)
         selected = a.key in self.grid.selected
         dimmed = self.grid.dim_imported and a.status == "imported"
         if selected:
@@ -177,28 +203,6 @@ class ThumbCell(Gtk.Widget):
             self.check.remove_css_class("imported-check")
         elif dimmed:
             self.check.add_css_class("imported-check")
-
-    def _on_pressed(self, gesture, n_press, x, y):
-        if self.asset is None:
-            return
-        button = gesture.get_current_button()
-        state = gesture.get_current_event_state()
-        self.grid.grab_focus()
-        if button == Gdk.BUTTON_SECONDARY:
-            if self.asset.key not in self.grid.selected:
-                self.grid.select_only(self.asset)
-            ok, pt = self.compute_point(self.grid, Graphene.Point().init(x, y))
-            self.grid.emit_context(self.asset, pt.x if ok else 0, pt.y if ok else 0)
-            return
-        if n_press == 2:
-            self.grid.select_only(self.asset)
-            if self.grid.on_activate:
-                self.grid.on_activate(self.asset)
-            return
-        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
-        self.grid.click(self.asset, ctrl, shift)
-
 
 class SectionHeader(Gtk.Box):
     def __init__(self, grid):
@@ -253,6 +257,7 @@ class RowWidget(Gtk.Box):
     def __init__(self, grid):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.grid = grid
+        self.row = None
         self.header = SectionHeader(grid)
         self.cells_box = Gtk.Box(spacing=GAP, margin_start=PAD, margin_end=PAD,
                                  margin_bottom=GAP)
@@ -261,6 +266,7 @@ class RowWidget(Gtk.Box):
         self.append(self.cells_box)
 
     def bind(self, row):
+        self.row = row
         if row.kind == "header":
             self.header.set_visible(True)
             self.cells_box.set_visible(False)
@@ -290,16 +296,22 @@ class RowWidget(Gtk.Box):
         for c in self.cells:
             c.unbind()
         self.header.section = None
+        self.row = None
 
 
 class PhotoGrid(Gtk.Widget):
     __gtype_name__ = "IosPhotosPhotoGrid"
 
-    def __init__(self, loader, dim_imported=False, show_edit_badge=True):
+    def __init__(self, loader, dim_imported=False, show_edit_badge=True,
+                 failure_reason=None, favorite_callback=None, hide_hidden_thumbnails=False):
         super().__init__(focusable=True, hexpand=True, vexpand=True)
         self.loader = loader
+        self.loader_owner = None
         self.dim_imported = dim_imported
         self.show_edit_badge = show_edit_badge
+        self.failure_reason = failure_reason
+        self.favorite_callback = favorite_callback
+        self.hide_hidden_thumbnails = hide_hidden_thumbnails
         self.sections = []
         self.order = []
         self._pos = {}
@@ -312,6 +324,11 @@ class PhotoGrid(Gtk.Widget):
         self._relayout_id = 0
         self._pending_scroll = None
         self._rows_widgets = set()
+        self._priority_files = []
+        self._last_scroll_value = 0.0
+        self._scroll_direction = 1
+        self._last_clicked_key = None
+        self._selection_before_click = None
         self.on_selection_changed = None
         self.on_activate = None
         self.on_context = None
@@ -324,8 +341,13 @@ class PhotoGrid(Gtk.Widget):
         self.list = Gtk.ListView(model=Gtk.NoSelection(model=self.store), factory=factory)
         self.list.add_css_class("photo-grid")
         self.list.set_can_focus(False)
+        click = Gtk.GestureClick(button=0)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._on_grid_pressed)
+        self.add_controller(click)
         self.scrolled = Gtk.ScrolledWindow(child=self.list, hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.scrolled.set_parent(self)
+        self.scrolled.get_vadjustment().connect("value-changed", self._on_viewport_changed)
 
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._on_key)
@@ -352,9 +374,83 @@ class PhotoGrid(Gtk.Widget):
             self._width = width
             self._queue_relayout()
 
+    def _on_grid_pressed(self, gesture, n_press, x, y):
+        cell = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while cell is not None and not isinstance(cell, ThumbCell):
+            cell = cell.get_parent()
+        if cell is None:
+            self._last_clicked_key = None
+            self._selection_before_click = None
+            return
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        ok, point = self.compute_point(cell, Graphene.Point().init(x, y))
+        self._handle_cell_press(
+            cell, gesture, n_press, point.x if ok else 0, point.y if ok else 0,
+        )
+
+    def _handle_cell_press(self, cell, gesture, n_press, x, y):
+        asset = cell.asset
+        if asset is None:
+            return
+        button = gesture.get_current_button()
+        state = gesture.get_current_event_state()
+        self.grab_focus()
+        if button == Gdk.BUTTON_SECONDARY:
+            if asset.key not in self.selected:
+                self.select_only(asset)
+            ok, point = cell.compute_point(self, Graphene.Point().init(x, y))
+            self.emit_context(asset, point.x if ok else 0, point.y if ok else 0)
+            self._last_clicked_key = None
+            self._selection_before_click = None
+            return
+        if n_press >= 2 and self._last_clicked_key == asset.key:
+            selection = self._selection_before_click
+            self._last_clicked_key = None
+            self._selection_before_click = None
+            if self.on_activate:
+                if selection is not None:
+                    self.selected, self.anchor = selection
+                    self.selection_updated()
+                self.on_activate(asset)
+            else:
+                self.select_only(asset)
+            return
+        self._last_clicked_key = asset.key
+        self._selection_before_click = (set(self.selected), self.anchor)
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        self.click(asset, ctrl, shift)
+
     def _queue_relayout(self):
         if not self._relayout_id:
             self._relayout_id = GLib.idle_add(self._relayout)
+
+    def _on_viewport_changed(self, adjustment):
+        value = adjustment.get_value()
+        if value != self._last_scroll_value:
+            self._scroll_direction = 1 if value > self._last_scroll_value else -1
+            self._last_scroll_value = value
+        self._prioritize_bound_requests()
+
+    def _prioritize_bound_requests(self):
+        rows = sorted(
+            (w for w in self._rows_widgets
+             if w.row is not None and w.row.kind == "cells"),
+            key=lambda w: w.row.index,
+        )
+        visible = [cell.asset.display for row in rows for cell in row.cells
+                   if cell.asset is not None]
+        near = []
+        if rows:
+            if self._scroll_direction >= 0:
+                start = max(row.row.index + len(row.row.items) for row in rows)
+                near = self.order[start:start + 3 * self.cols]
+            else:
+                start = min(row.row.index for row in rows)
+                near = self.order[max(0, start - 3 * self.cols):start]
+            near = [asset.display for asset in near]
+        self.loader.prioritize(visible, near, self._priority_files)
+        self._priority_files = list(dict.fromkeys(visible + near))
 
     def set_zoom(self, size):
         size = int(max(80, min(400, size)))
@@ -364,6 +460,9 @@ class PhotoGrid(Gtk.Widget):
 
     def set_sections(self, sections, keep_selection=True, scroll=None):
         """scroll: None (Position halten), "top", "bottom" oder Abschnitts-Key."""
+        if self._priority_files:
+            self.loader.prioritize(previous=self._priority_files)
+            self._priority_files = []
         self.sections = [s for s in sections if s.items or s.level == 1]
         self.order = [a for s in self.sections for a in s.items]
         self._pos = {a.key: i for i, a in enumerate(self.order)}

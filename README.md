@@ -24,18 +24,41 @@ Moderne Import-App für iPhone-Fotos und -Videos unter Linux, angelehnt an den I
 
 ## Installation
 
-Im Projektordner:
+Auf einem Linux-Rechner mit GTK 4/libadwaita und den iPhone-Werkzeugen:
 
 ```bash
-./install.sh
+git clone https://github.com/AJuenemann/ios-backup.git
+cd ios-backup
+bash install.sh
 ```
 
-Das Skript:
+Das Skript prüft zuerst die Systemvoraussetzungen. Mit `--check` lässt sich
+die Prüfung separat ausführen. Für unterstützte Distributionen kann
+`bash install.sh --install-deps` fehlende Systempakete nach Bestätigung durch
+`sudo` installieren; ohne diese Option verändert das Skript keine Systempakete.
+
+Paketnamen für die Laufzeitvoraussetzungen:
+
+| Distribution | Installationsbefehl |
+|---|---|
+| Debian / Ubuntu / Linux Mint 22.3 | `sudo apt update && sudo apt install python3 python3-venv python3-pip python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-graphene-1.0 ifuse usbmuxd libimobiledevice-utils exiftool fuse3 gvfs gvfs-daemons gvfs-fuse gvfs-backends gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav` |
+| Fedora | `sudo dnf install python3 python3-gobject gtk4 libadwaita ifuse libimobiledevice-utils perl-Image-ExifTool` |
+| Arch Linux | `sudo pacman -S --needed python python-gobject gtk4 libadwaita ifuse libimobiledevice perl-image-exiftool` |
+| openSUSE | `sudo zypper install python3 python3-gobject-Gdk4 typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 ifuse libimobiledevice-tools perl-Image-ExifTool` |
+
+Die Paketnamen können je nach Version und aktivierten Paketquellen abweichen.
+Falls der Installationsbefehl deiner Distribution nicht funktioniert, installiere
+die genannten Laufzeitkomponenten über deren Paketverwaltung.
+
+Die Installation:
 
 - erstellt/aktualisiert die venv unter `~/.local/share/ios-photos/venv`
 - installiert das Paket per `pip install .`
 - legt den Starter `~/.local/bin/ios-photos` an
 - installiert `.desktop`-Dateien und Icons unter `~/.local/share`
+- richtet den Hintergrundmonitor beim ersten Start unter `~/.config/autostart` ein
+- verwendet standardmäßig `~/iPhone Fotos` als Mediathek; ein bereits konfigurierter
+  Mediathekpfad bleibt erhalten
 
 Das App-Icon ist eine eigenstaendige, sechsfarbige Rosette auf hellem Hintergrund.
 Nach einem Icon-Update die App vollstaendig beenden und neu starten, damit auch
@@ -46,6 +69,15 @@ Danach starten mit:
 ```bash
 ios-photos
 ```
+
+Deinstallation:
+
+```bash
+bash uninstall.sh
+```
+
+Das entfernt Starter, Desktop-Dateien, Icons, Autostart-Eintrag und die
+installierte Laufzeitumgebung. **Mediathek und Konfiguration bleiben erhalten.**
 
 ## Automatisch beim Anschließen öffnen
 
@@ -69,8 +101,9 @@ erfolglos, wird die Datei nicht übernommen; die Fehlermeldung nennt kopierte
 und erwartete Bytezahlen. Ziellaufwerksfehler werden nicht als Gerätesperre wiederholt.
 
 Miniaturanfragen derselben Datei werden auch während der Verarbeitung gebündelt.
-Vorübergehende Vorschaufehler werden bei einer erneuten Anfrage nach fünf Sekunden
-wieder versucht; veraltete Ergebnisse dürfen keine inzwischen neu belegte Kachel ändern.
+Nach drei erfolglosen Versuchen wird eine Vorschau als fehlgeschlagen gezählt;
+ein erneuter Gerätescan kann sie erneut versuchen. Veraltete Ergebnisse dürfen
+keine inzwischen neu belegte Kachel ändern.
 
 Unter **Einstellungen → iPhone anschließen → Im Hintergrund auf iPhones warten**
 lässt sich das dauerhaft abschalten. **Beim Anschließen öffnen** steuert das
@@ -97,12 +130,20 @@ sudo apt install gstreamer1.0-libav
 
 ## Mediathek-Struktur
 
-### Direkter Import ohne iPhone-Fotodatenbank
+### Geräteimport und iPhone-Fotodatenbank
 
-Die App liest ausschließlich die zugänglichen Mediendateien unter `DCIM`.
-Sie öffnet weder `PhotoData/Photos.sqlite` noch deren WAL-/SHM-Dateien und
-erstellt kein Gerätebackup. Eine automatische Erkennung oder ein separater
-Bereich für auf dem iPhone gelöschte Objekte ist nicht vorhanden.
+Importiert werden ausschließlich zugängliche Mediendateien unter `DCIM`.
+Zusätzlich liest die App `PhotoData/Photos.sqlite` read-only, um Favoriten und
+ausgeblendete Objekte zu erkennen; die iPhone-Datenbank wird nicht verändert.
+Ausgeblendete Objekte erscheinen normal in der Liste und werden bei
+„Alle auswählen“ und „Alle neuen Objekte importieren“ eingeschlossen. Ihre
+Miniaturansichten werden durch einen Platzhalter ersetzt. Die große Vorschau
+zeigt sie erst nach einem Klick auf „Ausgeblendetes Objekt anzeigen“. Ist der
+Status ausgeblendeter Objekte nicht lesbar, wird der Geräteimport zum Schutz
+vor einer unvollständigen Kennzeichnung gestoppt.
+
+Die App erstellt kein Gerätebackup. Eine automatische Erkennung oder ein
+separater Bereich für auf dem iPhone gelöschte Objekte ist nicht vorhanden.
 
 Vor dem Import unerwünschte Objekte auf dem iPhone selbst verwalten. Die
 Geräteansicht aktualisiert sich automatisch im Hintergrund, sobald du zur
@@ -208,6 +249,94 @@ Wenn im Mediathek-Ordner bereits Fotos liegen:
 2. Optional **In Datumsordner einsortieren**, um alte `100APPLE`-Strukturen nach `JJJJ/MM/TT` zu verschieben
 
 ## Entwicklung / Tests
+
+Einrichtung, Architektur und Start mit einem simulierten iPhone stehen in
+[CONTRIBUTING.md](./CONTRIBUTING.md).
+
+### Professionelles DEB-Paket
+
+Unter Debian- und Ubuntu-basierten Distributionen wird das Programm als
+`.deb`-Paket gebaut:
+
+```bash
+bash build-deb.sh
+```
+
+Das Paket wird unter `dist/ios-photos_<Version>_<Architektur>.deb` erzeugt.
+Die Installation und spätere Updates erfolgen ohne manuelles Skript:
+
+```bash
+sudo apt install ./ios-photos_<Version>_<Architektur>.deb
+```
+
+Bei Updates dieselbe Datei mit dem höheren Paketstand erneut installieren:
+
+```bash
+sudo apt install ./ios-photos_<Version>_<Architektur>.deb
+```
+
+### Installation und Fehlerdiagnose unter Linux Mint 22.3
+
+Das neue Paket auf Linux Mint 22.3 installieren und fehlende Systempakete setzen:
+
+```bash
+bash install.sh --install-deps
+```
+
+Danach die Voraussetzungen und den Programmstart separat prüfen:
+
+```bash
+bash install.sh --check
+ios-photos
+```
+
+Den zweiten Befehl im Terminal starten lassen, damit Abstürze, Python-Traces,
+GTK-/libadwaita-Meldungen und Geräteeigenschaften sichtbar werden. Bei einem
+Fehler alles aus dem Terminal einschließlich des Befehls und der letzten
+Ausgabenzeilen dokumentieren.
+
+Zusätzlich lässt sich die Ausgabe in eine Datei umleiten:
+
+```bash
+bash install.sh --check
+ios-photos 2>&1 | tee ios-photos.log
+```
+
+Die erzeugte Datei `ios-photos.log` zusammen mit einem Screenshot der Anzeige
+bereitstellen. `ios-photos.log` kann ebenfalls über den Dateimanager im Terminalordner
+gefunden werden. Bei einem leeren oder weißen Hauptbereich außerdem bestätigen,
+ob die Fensterschaltflächen oben rechts sichtbar sind und ob ein iPhone
+angeschlossen oder ein Mediathekordner bereits mit Fotos gefüllt ist.
+
+Nach Updates zu iPhone-Zugriff oder Gerätemount die App vollständig beenden
+und neu starten. Bei einem weiterhin defekten FUSE-Mount vor dem erneuten
+Import prüfen:
+
+```bash
+ios-photos 2>&1 | tee ios-photos.log
+```
+
+Ein Eintrag zur Re-Mount- oder DCIM-Prüfung wie `ifuse`, `EIO`, `ENOTCONN`
+oder `Verbindung fehlgeschlagen` gehört in die Fehlerausgabe.
+
+### Nur die installierte App aktualisieren
+
+Für ein Update muss die App nicht deinstalliert werden:
+
+1. In der laufenden App **Strg+Q** drücken, damit auch der Hintergrundmonitor
+   beendet wird.
+2. Das neue Versionsarchiv auf den Rechner übertragen und in einen neuen Ordner
+   entpacken.
+3. Ein Terminal in diesem entpackten Ordner öffnen und ausführen:
+
+   ```bash
+   bash install.sh --install-deps
+   ```
+
+   Der vorhandene Starter und die Laufzeitumgebung werden aktualisiert. Die
+   Mediathek und Einstellungen bleiben erhalten. `uninstall.sh` hierfür nicht
+   ausführen.
+4. Die App wieder aus dem Anwendungsmenü starten.
 
 Tests ausführen:
 

@@ -6,16 +6,71 @@ Ein Objekt (Asset) entspricht einem Eintrag in Apple Fotos, z. B.:
   DSC00071.JPG + DSC00071.ARW (RAW + JPEG)
 """
 
+import logging
 import os
 import re
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 PHOTO_EXT = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp"}
 RAW_EXT = {".dng", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2"}
 VIDEO_EXT = {".mov", ".mp4", ".m4v", ".3gp", ".avi"}
 SIDECAR_EXT = {".aae", ".xmp"}
 MEDIA_EXT = PHOTO_EXT | RAW_EXT | VIDEO_EXT
+log = logging.getLogger(__name__)
+
+
+def normalize_dcim_rel(path):
+    path = os.path.normpath(str(path).replace("\\", os.sep)).replace(os.sep, "/")
+    if path.casefold().startswith("dcim/"):
+        path = path[5:]
+    if path in ("", ".", "..") or path.startswith("../") or path.startswith("/"):
+        return None
+    return path.casefold()
+
+
+def read_iphone_asset_flags(mountpoint):
+    """Liest Favoriten- und Ausgeblendet-Pfade read-only aus der Fotos-Datenbank."""
+    database = Path(mountpoint) / "PhotoData" / "Photos.sqlite"
+    try:
+        uri = database.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(ZASSET)")}
+            required = {"ZDIRECTORY", "ZFILENAME"}
+            if not required <= columns:
+                raise sqlite3.DatabaseError("ZASSET enthält nicht die benötigten Spalten")
+            flags = [column for column in ("ZFAVORITE", "ZHIDDEN") if column in columns]
+            if not flags:
+                raise sqlite3.DatabaseError("ZASSET enthält keine Statusspalten")
+            selected = ", ".join(["ZDIRECTORY", "ZFILENAME", *flags])
+            condition = " OR ".join(f"{column}=1" for column in flags)
+            rows = db.execute(f"SELECT {selected} FROM ZASSET WHERE {condition}").fetchall()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        log.warning("iPhone-Fotomarkierungen aus %s nicht lesbar: %s", database, exc)
+        return None, None
+    result = {
+        "ZFAVORITE": set() if "ZFAVORITE" in flags else None,
+        "ZHIDDEN": set() if "ZHIDDEN" in flags else None,
+    }
+    for row in rows:
+        directory, filename, *values = row
+        if isinstance(directory, str) and isinstance(filename, str):
+            rel = normalize_dcim_rel(os.path.join(directory, filename))
+            if rel is not None:
+                for column, value in zip(flags, values):
+                    if value:
+                        result[column].add(rel)
+    if result["ZHIDDEN"] is None:
+        log.warning("iPhone-Datenbank %s enthält keine ZHIDDEN-Spalte", database)
+    return result["ZFAVORITE"], result["ZHIDDEN"]
+
+
+def read_iphone_favorites(mountpoint):
+    """Liest Favoritenpfade read-only aus der internen Fotos-Datenbank."""
+    return read_iphone_asset_flags(mountpoint)[0]
 
 _EDIT_RE = re.compile(r"^([A-Za-z]+)_([EO])(\d{3,})$")
 
@@ -184,7 +239,8 @@ def scan_tree(root, skip_dirs=(".ios-photos",), progress=None, hidden_rels=None,
             rel = os.path.relpath(path, root).replace(os.sep, "/")
             files.append(SourceFile(path, rel, name, st.st_size, st.st_mtime, ftype))
         if files:
-            assets.extend(build_assets(files, hidden_rels=hidden_rels))
+            dir_assets = build_assets(files, hidden_rels=hidden_rels)
+            assets.extend(dir_assets)
             count += len(files)
             if progress:
                 progress(count)

@@ -127,8 +127,10 @@ def mount(udid):
     mp = str(runtime_dir() / udid)
     if is_mounted(mp):
         try:
-            os.listdir(mp)
-            return mp, ""
+            dcim = os.path.join(mp, "DCIM")
+            if os.path.isdir(dcim):
+                os.listdir(dcim)
+                return mp, ""
         except OSError:
             unmount(mp)
     os.makedirs(mp, exist_ok=True)
@@ -239,8 +241,6 @@ class DeviceMonitor:
         if state != READY:
             dev.state, dev.message = state, msg
             return before != (dev.state, dev.name, dev.message)
-        if dev.state == READY and dev.mountpoint and os.path.isdir(os.path.join(dev.mountpoint, "DCIM")):
-            return False
         if state == READY:
             info = device_info(dev.udid)
             dev.name = info.get("DeviceName") or dev.name
