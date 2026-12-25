@@ -57,6 +57,18 @@ class SidebarRow(Gtk.ListBoxRow):
         self.set_child(box)
 
 
+def _app_title_widget():
+    title = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    name = Gtk.Label(label=APP_NAME)
+    name.add_css_class("title")
+    version = Gtk.Label(label=f"Version {app_version()}")
+    version.add_css_class("caption")
+    version.add_css_class("dim-label")
+    title.append(name)
+    title.append(version)
+    return title
+
+
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title=APP_NAME,
@@ -88,8 +100,7 @@ class MainWindow(Adw.ApplicationWindow):
         # ---- Seitenleiste
         side_tv = Adw.ToolbarView()
         side_header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
-        side_header.set_title_widget(
-            Adw.WindowTitle(title=APP_NAME, subtitle=f"Version {app_version()}"))
+        side_header.set_title_widget(_app_title_widget())
         menu = Gio.Menu()
         menu.append("Neues Album …", "win.new-album")
         sec = Gio.Menu()

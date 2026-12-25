@@ -72,7 +72,21 @@ def test_app_version_is_visible_and_central():
 
     assert "def app_version()" in config
     assert "APP_NAME} {app_version()}" in app or 'f"{APP_NAME} {app_version()}"' in app
-    assert 'title=APP_NAME, subtitle=f"Version {app_version()}"' in window
+    assert "Gtk.Label(label=f\"Version {app_version()}\")" in window
+    assert "side_header.set_title_widget(_app_title_widget())" in window
+
+
+def test_app_title_places_version_in_a_separate_label():
+    from ios_photos import app  # noqa: F401
+    from ios_photos.config import APP_NAME, app_version
+    from ios_photos.ui.window import _app_title_widget
+
+    title = _app_title_widget()
+    name = title.get_first_child()
+    version = name.get_next_sibling()
+
+    assert name.get_label() == APP_NAME
+    assert version.get_label() == f"Version {app_version()}"
 
 
 def test_deb_postinst_removes_old_local_install():
