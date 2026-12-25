@@ -316,6 +316,29 @@ def test_scrolling_cancels_queued_offscreen_thumbnails(tmp_path):
     loader.stop()
 
 
+def test_thumbnail_failure_is_written_to_diagnostics(tmp_path, monkeypatch, caplog):
+    import logging
+    from ios_photos.ui import thumbloader
+
+    loader = ThumbLoader(tmp_path, workers=0)
+    file = SimpleNamespace(path="/device/IMG_0001.HEIC", mtime=0, size=1, ftype="photo")
+    job = loader._new_job(file, None, 0, False, "thumbnail")
+
+    def fail(*_args, **_kwargs):
+        raise OSError("decoder failed")
+
+    monkeypatch.setattr(thumbloader, "get_thumbnail", fail)
+    monkeypatch.setattr(thumbloader.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(thumbloader.GLib, "idle_add", lambda *_args: None)
+    caplog.set_level(logging.ERROR, logger=thumbloader.__name__)
+
+    loader._process(job)
+    loader.stop()
+
+    assert "Vorschau fehlgeschlagen für IMG_0001.HEIC" in caplog.text
+    assert "decoder failed" in caplog.text
+
+
 def test_scrolling_prioritizes_latest_ifuse_thumbnail(tmp_path, monkeypatch):
     from ios_photos.ui import thumbloader
 

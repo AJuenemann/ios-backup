@@ -15,6 +15,7 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 from .config import APP_ICON, APP_ID, APP_NAME, app_version, Config, autostart_file  # noqa: E402
 from .device.monitor import DeviceMonitor  # noqa: E402
+from .diagnostics import configure_diagnostics  # noqa: E402
 
 DATA_DIR = Path(__file__).parent / "data"
 
@@ -62,6 +63,7 @@ class Application(Adw.Application):
     # ---------------------------------------------------------------- Start
     def do_startup(self):
         Adw.Application.do_startup(self)
+        self.diagnostics_path = configure_diagnostics()
         GLib.set_application_name(APP_NAME)
         Gtk.Window.set_default_icon_name(APP_ICON)
         from gi.repository import Gdk

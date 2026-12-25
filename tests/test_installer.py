@@ -44,6 +44,7 @@ def test_installer_verifies_python_dependencies():
     installer = (ROOT / "install.sh").read_text()
 
     assert 'import PIL, av, pillow_heif' in installer
+    assert "Kopplung, USB-Zugriff, ifuse-Mount" in installer
 
 
 def test_deb_build_script_has_system_install_layout():

@@ -37,6 +37,10 @@ def cache_dir():
     return _xdg("XDG_CACHE_HOME", ".cache") / "ios-photos"
 
 
+def diagnostics_log_path():
+    return _xdg("XDG_STATE_HOME", ".local/state") / "ios-photos" / "diagnostics.log"
+
+
 def runtime_dir():
     base = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/ios-photos-{os.getuid()}"
     return Path(base) / "ios-photos"

@@ -15,14 +15,16 @@ from .photogrid import PhotoGrid, Section
 from .util import fmt_count, fmt_day, fmt_int, fmt_size, group_by_day, idle, run_in_thread
 
 FILTERS = [("all", "Alle Objekte"), ("photo", "Fotos"), ("video", "Videos"), ("live", "Live Photos")]
+SCAN_ERROR = "scan-error"
 log = logging.getLogger(__name__)
 
 
 class _ScanResult(list):
-    def __init__(self, assets, device_favorites=None, device_hidden=None):
+    def __init__(self, assets, device_favorites=None, device_hidden=None, scan_errors=0):
         super().__init__(assets)
         self.device_favorites = device_favorites
         self.device_hidden = device_hidden
+        self.scan_errors = scan_errors
 
 
 def _match(asset, flt):
@@ -245,6 +247,11 @@ class ImportView(Adw.NavigationPage):
             p.set_description(GLib.markup_escape_text(message or "Unbekannter Fehler.")
                               + "\n\nPrüfe das Kabel, entsperre das iPhone und versuche es erneut.")
             self.state_button.set_label("Erneut versuchen")
+        elif state == SCAN_ERROR:
+            p.set_icon_name("dialog-warning-symbolic")
+            p.set_title("Einlesen fehlgeschlagen")
+            p.set_description(GLib.markup_escape_text(message or "Unbekannter Fehler."))
+            self.state_button.set_label("Erneut versuchen")
         elif state == "empty":
             p.set_icon_name("image-x-generic-symbolic")
             p.set_title("Keine Fotos oder Videos")
@@ -261,7 +268,7 @@ class ImportView(Adw.NavigationPage):
         self.stack.set_visible_child_name("state")
 
     def _on_state_button(self, _btn):
-        if self._state == "empty":
+        if self._state in ("empty", SCAN_ERROR):
             self.reload()
         elif self._state == "no-library":
             self.win.open_preferences()
@@ -282,16 +289,14 @@ class ImportView(Adw.NavigationPage):
             return None
         lib = self.win.library
         lib.mark_status(assets)
+        scan_errors = getattr(assets, "scan_errors", 0)
         if self.device.fake:
             favorites, hidden = None, set()
         else:
-            favorites, hidden = read_iphone_asset_flags(self.device.mountpoint)
-            if hidden is None:
-                raise RuntimeError(
-                    "Der Status ausgeblendeter iPhone-Objekte ist nicht lesbar. "
-                    "Der Import wurde zum Schutz vor einem unbeabsichtigten Import gestoppt."
-                )
-        result = _ScanResult(assets, favorites, hidden)
+            favorites, hidden = read_iphone_asset_flags(
+                self.device.mountpoint, require_hidden=True
+            )
+        result = _ScanResult(assets, favorites, hidden, scan_errors)
         if favorites is not None:
             found = set()
             for asset in assets:
@@ -362,6 +367,7 @@ class ImportView(Adw.NavigationPage):
 
         def failed(_err):
             self._refreshing = False
+            self._log_scan_failure(_err)
 
         run_in_thread(lambda: self._scan(cancel), done, failed)
 
@@ -375,6 +381,7 @@ class ImportView(Adw.NavigationPage):
             self.assets = None
             self._show_state(LOCKED)
             return
+        self._scan_errors = getattr(assets, "scan_errors", 0)
         device_favorites = getattr(assets, "device_favorites", None)
         self.assets = list(assets)
         if device_favorites is not None and self.device.udid:
@@ -405,11 +412,41 @@ class ImportView(Adw.NavigationPage):
         )
         self._loaded_at = time.monotonic()
         self._show_content(scroll=None if quiet else "top", quiet=quiet)
+        if self._scan_errors and not quiet:
+            self._show_partial_scan_warning(self._scan_errors)
         self._start_preview_status()
+
+    def _show_partial_scan_warning(self, count):
+        body = (
+            f"Bei {count} Datei- oder Verzeichniszugriffen gab es Fehler. "
+            "Die Geräteliste ist möglicherweise unvollständig."
+        )
+        diagnostics_path = getattr(
+            getattr(self.win, "app", None), "diagnostics_path", None
+        )
+        if diagnostics_path:
+            body += f"\n\nDetails stehen im Diagnoseprotokoll:\n{diagnostics_path}"
+        alert(self.win, "Scan unvollständig", body)
 
     def _load_failed(self, err):
         self.loading = False
-        self._show_state(ERROR, str(err))
+        self._log_scan_failure(err)
+        diagnostics_path = getattr(
+            getattr(self.win, "app", None), "diagnostics_path", None
+        )
+        if diagnostics_path:
+            message = f"{err}\n\nDiagnoseprotokoll:\n{diagnostics_path}"
+        else:
+            message = f"{err}\n\nDas Diagnoseprotokoll konnte nicht angelegt werden."
+        self._show_state(SCAN_ERROR, message)
+
+    def _log_scan_failure(self, err):
+        log.error(
+            "iPhone-Einlesen fehlgeschlagen: Modell=%s, iOS=%s, Fehlerklasse=%s",
+            self.device.model or "unbekannt",
+            self.device.ios or "unbekannt",
+            type(err).__name__,
+        )
 
     def _start_preview_status(self):
         if self._preview_status_id:

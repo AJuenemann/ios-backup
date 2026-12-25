@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import logging
 import os
 import shutil
 import subprocess
@@ -24,9 +25,11 @@ except ImportError:  # pragma: no cover
 
 from .scanner import RAW_EXT, VIDEO_EXT
 
+log = logging.getLogger(__name__)
+
 THUMB_SIZE = 360
 PREVIEW_SIZE = 2048
-THUMBNAIL_VERSION = 10
+THUMBNAIL_VERSION = 11
 _IFUSE_ROOT = os.path.abspath(runtime_dir()) + os.sep
 _SOURCE_DECODE_LOCK = threading.Lock()
 

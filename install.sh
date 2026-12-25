@@ -137,7 +137,8 @@ if ((${#missing[@]})); then
 fi
 
 if [[ "${mode}" == "--check" ]]; then
-  echo "Alle Voraussetzungen sind vorhanden."
+  echo "Alle Softwarevoraussetzungen sind vorhanden."
+  echo "Kopplung, USB-Zugriff, ifuse-Mount und Zugriff auf Photos.sqlite werden hier nicht geprüft."
   exit 0
 fi
 

@@ -9,11 +9,13 @@ Ein Objekt (Asset) entspricht einem Eintrag in Apple Fotos, z. B.:
 import logging
 import os
 import re
+import shutil
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 PHOTO_EXT = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp"}
 RAW_EXT = {".dng", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2"}
@@ -32,24 +34,119 @@ def normalize_dcim_rel(path):
     return path.casefold()
 
 
-def read_iphone_asset_flags(mountpoint):
+def _read_iphone_asset_rows(db, *, not_indexed=False):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(ZASSET)")}
+    if not columns:
+        raise sqlite3.DatabaseError("ZASSET-Tabelle nicht gefunden")
+    required = {"ZDIRECTORY", "ZFILENAME"}
+    if not required <= columns:
+        missing = ", ".join(sorted(required - columns))
+        available = ", ".join(sorted(columns)) or "(keine)"
+        raise sqlite3.DatabaseError(
+            f"ZASSET fehlen Spalten {missing}; vorhanden: {available}"
+        )
+    flags = [column for column in ("ZFAVORITE", "ZHIDDEN") if column in columns]
+    if not flags:
+        available = ", ".join(sorted(columns)) or "(keine)"
+        raise sqlite3.DatabaseError(
+            f"ZASSET enthält keine Statusspalten; vorhanden: {available}"
+        )
+    selected = ", ".join(["ZDIRECTORY", "ZFILENAME", *flags])
+    condition = " OR ".join(f"{column}=1" for column in flags)
+    table_scan = " NOT INDEXED" if not_indexed else ""
+    rows = db.execute(
+        f"SELECT {selected} FROM ZASSET{table_scan} WHERE {condition}"
+    ).fetchall()
+    return columns, flags, rows
+
+
+def _read_iphone_asset_rows_with_fallback(db):
+    try:
+        return _read_iphone_asset_rows(db)
+    except sqlite3.DatabaseError as exc:
+        if _is_duplicate_index_schema_error(exc):
+            log.warning(
+                "SQLite meldet einen doppelten Schema-Index; "
+                "lese das Schema read-only tolerant: %s",
+                exc,
+            )
+            db.execute("PRAGMA writable_schema=ON")
+            try:
+                return _read_iphone_asset_rows(db)
+            except sqlite3.DatabaseError as fallback_exc:
+                if not _is_malformed_database_image(fallback_exc):
+                    raise
+                exc = fallback_exc
+        elif not _is_malformed_database_image(exc):
+            raise
+        log.warning(
+            "SQLite meldet eine beschädigte Datenbankseite; "
+            "lese ZASSET ohne Sekundärindizes: %s",
+            exc,
+        )
+        return _read_iphone_asset_rows(db, not_indexed=True)
+
+
+def _is_malformed_database_image(exc):
+    return str(exc) == "database disk image is malformed"
+
+
+def _file_signature(path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _copy_iphone_database_files(database, snapshot):
+    wal = Path(f"{database}-wal")
+    before = (_file_signature(database), _file_signature(wal))
+    shutil.copyfile(database, snapshot)
+    if before[1] is not None:
+        shutil.copyfile(wal, Path(f"{snapshot}-wal"))
+    if before != (_file_signature(database), _file_signature(wal)):
+        raise sqlite3.DatabaseError(
+            "iPhone-Fotosdatenbank änderte sich während des lokalen Kopierens"
+        )
+
+
+def _is_duplicate_index_schema_error(exc):
+    message = str(exc)
+    return (
+        message.startswith("malformed database schema (")
+        and ") - index " in message
+        and message.endswith(" already exists")
+    )
+
+
+def read_iphone_asset_flags(mountpoint, *, require_hidden=False):
     """Liest Favoriten- und Ausgeblendet-Pfade read-only aus der Fotos-Datenbank."""
     database = Path(mountpoint) / "PhotoData" / "Photos.sqlite"
     try:
-        uri = database.absolute().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            columns = {row[1] for row in db.execute("PRAGMA table_info(ZASSET)")}
-            required = {"ZDIRECTORY", "ZFILENAME"}
-            if not required <= columns:
-                raise sqlite3.DatabaseError("ZASSET enthält nicht die benötigten Spalten")
-            flags = [column for column in ("ZFAVORITE", "ZHIDDEN") if column in columns]
-            if not flags:
-                raise sqlite3.DatabaseError("ZASSET enthält keine Statusspalten")
-            selected = ", ".join(["ZDIRECTORY", "ZFILENAME", *flags])
-            condition = " OR ".join(f"{column}=1" for column in flags)
-            rows = db.execute(f"SELECT {selected} FROM ZASSET WHERE {condition}").fetchall()
+        with TemporaryDirectory(prefix="ios-photos-") as temporary_directory:
+            snapshot = Path(temporary_directory) / "Photos.sqlite"
+            _copy_iphone_database_files(database, snapshot)
+            log.info("SQLite-Dateien lokal kopiert (Datenintegrität ungeprüft)")
+            snapshot_uri = snapshot.as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(snapshot_uri, uri=True)) as db:
+                columns, flags, rows = _read_iphone_asset_rows_with_fallback(db)
     except (OSError, ValueError, sqlite3.Error) as exc:
-        log.warning("iPhone-Fotomarkierungen aus %s nicht lesbar: %s", database, exc)
+        detail = (
+            f"{exc.strerror or type(exc).__name__} (errno={exc.errno})"
+            if isinstance(exc, OSError)
+            else str(exc)
+        )
+        log.warning(
+            "iPhone-Fotomarkierungen aus PhotoData/Photos.sqlite nicht lesbar (%s): %s",
+            type(exc).__name__,
+            detail,
+        )
+        if require_hidden:
+            raise RuntimeError(
+                f"Status ausgeblendeter iPhone-Objekte ist nicht lesbar: "
+                f"{type(exc).__name__}: {detail}"
+            ) from exc
         return None, None
     result = {
         "ZFAVORITE": set() if "ZFAVORITE" in flags else None,
@@ -64,13 +161,36 @@ def read_iphone_asset_flags(mountpoint):
                     if value:
                         result[column].add(rel)
     if result["ZHIDDEN"] is None:
-        log.warning("iPhone-Datenbank %s enthält keine ZHIDDEN-Spalte", database)
+        log.warning(
+            "iPhone-Datenbank enthält keine ZHIDDEN-Spalte; ZASSET-Spalten: %s",
+            ", ".join(sorted(columns)) or "(keine)",
+        )
+        if require_hidden:
+            raise RuntimeError(
+                "Status ausgeblendeter iPhone-Objekte ist nicht lesbar: "
+                "Die ZHIDDEN-Spalte fehlt in PhotoData/Photos.sqlite."
+            )
+    else:
+        log.info(
+            "iPhone-Fotomarkierungen gelesen: ZASSET-Spalten=%s, Favoriten=%s, "
+            "Ausgeblendet=%s",
+            ", ".join(sorted(columns)),
+            len(result["ZFAVORITE"]) if result["ZFAVORITE"] is not None else "nicht vorhanden",
+            len(result["ZHIDDEN"]),
+        )
     return result["ZFAVORITE"], result["ZHIDDEN"]
 
 
 def read_iphone_favorites(mountpoint):
     """Liest Favoritenpfade read-only aus der internen Fotos-Datenbank."""
     return read_iphone_asset_flags(mountpoint)[0]
+
+
+class ScanResult(list):
+    def __init__(self):
+        super().__init__()
+        self.scan_errors = 0
+
 
 _EDIT_RE = re.compile(r"^([A-Za-z]+)_([EO])(\d{3,})$")
 
@@ -218,9 +338,24 @@ def build_assets(files, key_prefix="", hidden_rels=None):
 
 def scan_tree(root, skip_dirs=(".ios-photos",), progress=None, hidden_rels=None, cancel=None):
     """Durchsucht `root` rekursiv (versteckte Ordner werden übersprungen). None bei Abbruch."""
-    assets = []
+    assets = ScanResult()
     count = 0
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def report_error(exc, relative_path):
+        assets.scan_errors += 1
+        reason = exc.strerror or type(exc).__name__
+        log.warning(
+            "Unvollständiger Scan: %s nicht lesbar (%s, errno=%s)",
+            relative_path,
+            reason,
+            exc.errno,
+        )
+
+    def on_walk_error(exc):
+        path = exc.filename or root
+        report_error(exc, os.path.relpath(path, root))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
         if cancel is not None and cancel.is_set():
             return None
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in skip_dirs)
@@ -234,7 +369,8 @@ def scan_tree(root, skip_dirs=(".ios-photos",), progress=None, hidden_rels=None,
             path = os.path.join(dirpath, name)
             try:
                 st = os.stat(path)
-            except OSError:
+            except OSError as exc:
+                report_error(exc, os.path.relpath(path, root))
                 continue
             rel = os.path.relpath(path, root).replace(os.sep, "/")
             files.append(SourceFile(path, rel, name, st.st_size, st.st_mtime, ftype))

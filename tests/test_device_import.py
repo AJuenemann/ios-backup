@@ -1,4 +1,5 @@
 import builtins
+import logging
 import sqlite3
 import threading
 from pathlib import Path
@@ -6,9 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
+import ios_photos.media.scanner as scanner
 from ios_photos.device.monitor import READY, Device
 from ios_photos.library.importer import run_import
 from ios_photos.media.scanner import read_iphone_asset_flags, read_iphone_favorites, scan_dcim
+from ios_photos.ui import import_view as import_view_module
 from ios_photos.ui.import_view import ImportView
 from ios_photos.ui.window import MainWindow
 
@@ -90,6 +93,203 @@ def test_reads_iphone_hidden_flags_read_only(tmp_path):
     assert database.read_bytes() == before
 
 
+def test_reads_mounted_database_only_after_local_copy(tmp_path, monkeypatch):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO ZASSET VALUES "
+            "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0)"
+        )
+    connect = sqlite3.connect
+
+    def local_only_connect(path, *args, **kwargs):
+        assert str(database) not in str(path)
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", local_only_connect)
+
+    assert read_iphone_asset_flags(tmp_path) == (
+        set(),
+        {"100apple/img_0001.jpg"},
+    )
+
+
+def test_reads_iphone_flags_with_duplicate_schema_index_read_only(tmp_path, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    duplicate_index = "Z_AdditionalAssetAttributes_byImportedByBundleIdentifierIndex"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO ZASSET VALUES "
+            "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0),"
+            "('DCIM/100APPLE', 'IMG_0002.JPG', 0, 1)"
+        )
+        db.execute(f"CREATE INDEX {duplicate_index} ON ZASSET(ZFILENAME)")
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute(
+            "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql) "
+            "VALUES ('index', ?, 'ZASSET', 0, ?)",
+            (duplicate_index, f"CREATE INDEX {duplicate_index} ON ZASSET(ZHIDDEN)"),
+        )
+        db.execute("PRAGMA writable_schema=OFF")
+    before = database.read_bytes()
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    favorites, hidden = read_iphone_asset_flags(tmp_path)
+
+    assert favorites == {"100apple/img_0002.jpg"}
+    assert hidden == {"100apple/img_0001.jpg"}
+    assert "doppelten Schema-Index" in caplog.text
+    assert database.read_bytes() == before
+
+
+def test_reads_iphone_flags_from_wal_snapshot_read_only(tmp_path):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    writer = sqlite3.connect(database)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        writer.execute(
+            "INSERT INTO ZASSET VALUES "
+            "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0),"
+            "('DCIM/100APPLE', 'IMG_0002.JPG', 0, 1)"
+        )
+        writer.commit()
+        wal = Path(f"{database}-wal")
+        assert wal.exists() and wal.stat().st_size
+        database_before = database.read_bytes()
+        wal_before = wal.read_bytes()
+
+        favorites, hidden = read_iphone_asset_flags(tmp_path)
+
+        assert favorites == {"100apple/img_0002.jpg"}
+        assert hidden == {"100apple/img_0001.jpg"}
+        assert database.read_bytes() == database_before
+        assert wal.read_bytes() == wal_before
+    finally:
+        writer.close()
+
+
+def test_reads_iphone_flags_when_secondary_index_is_corrupt(tmp_path, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO ZASSET VALUES (?, ?, ?, ?)",
+            (
+                (
+                    "DCIM/100APPLE",
+                    f"IMG_{index:04}.JPG",
+                    int(index == 0),
+                    int(index == 1),
+                )
+                for index in range(1000)
+            ),
+        )
+        db.execute("CREATE INDEX ZASSET_hidden_idx ON ZASSET(ZHIDDEN)")
+        db.execute("CREATE INDEX ZASSET_favorite_idx ON ZASSET(ZFAVORITE)")
+        rootpage = db.execute(
+            "SELECT rootpage FROM sqlite_schema WHERE name='ZASSET_hidden_idx'"
+        ).fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    with database.open("r+b") as db_file:
+        db_file.seek((rootpage - 1) * page_size)
+        db_file.write(b"\x00")
+    before = database.read_bytes()
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    favorites, hidden = read_iphone_asset_flags(tmp_path)
+
+    assert favorites == {"100apple/img_0001.jpg"}
+    assert hidden == {"100apple/img_0000.jpg"}
+    assert "lese ZASSET ohne Sekundärindizes" in caplog.text
+    assert database.read_bytes() == before
+
+
+def test_does_not_accept_corrupt_iphone_asset_table(tmp_path, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO ZASSET VALUES (?, ?, ?, ?)",
+            (
+                ("DCIM/100APPLE", f"IMG_{index:04}.JPG", int(index == 0), 0)
+                for index in range(1000)
+            ),
+        )
+        rootpage = db.execute(
+            "SELECT rootpage FROM sqlite_schema WHERE name='ZASSET'"
+        ).fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    with database.open("r+b") as db_file:
+        db_file.seek((rootpage - 1) * page_size)
+        db_file.write(b"\x00")
+    before = database.read_bytes()
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    assert read_iphone_asset_flags(tmp_path) == (None, None)
+
+    assert "database disk image is malformed" in caplog.text
+    assert database.read_bytes() == before
+
+
+def test_rejects_database_changed_during_local_copy(tmp_path, monkeypatch, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO ZASSET VALUES "
+            "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0)"
+        )
+    original_copyfile = scanner.shutil.copyfile
+
+    def copy_then_change(source, destination):
+        result = original_copyfile(source, destination)
+        if Path(source) == database:
+            with database.open("ab") as db_file:
+                db_file.write(b"x")
+        return result
+
+    monkeypatch.setattr(scanner.shutil, "copyfile", copy_then_change)
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    assert read_iphone_asset_flags(tmp_path) == (None, None)
+
+    assert "änderte sich während des lokalen Kopierens" in caplog.text
+
+
 @pytest.mark.parametrize("database_state", ["missing", "corrupt", "incompatible"])
 def test_unavailable_iphone_favorites_fall_back(tmp_path, database_state):
     database = tmp_path / "PhotoData" / "Photos.sqlite"
@@ -102,6 +302,45 @@ def test_unavailable_iphone_favorites_fall_back(tmp_path, database_state):
                 db.execute("CREATE TABLE ZASSET (ZFILENAME TEXT)")
 
     assert read_iphone_favorites(tmp_path) is None
+
+
+def test_unreadable_iphone_database_logs_cause_without_mount_path(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    assert read_iphone_asset_flags(tmp_path) == (None, None)
+
+    assert "FileNotFoundError" in caplog.text
+    assert "errno=2" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_missing_hidden_column_logs_available_schema(tmp_path, caplog):
+    (tmp_path / "PhotoData").mkdir()
+    with sqlite3.connect(tmp_path / "PhotoData" / "Photos.sqlite") as db:
+        db.execute(
+            "CREATE TABLE ZASSET (ZFAVORITE INTEGER, ZDIRECTORY TEXT, ZFILENAME TEXT)"
+        )
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    _, hidden = read_iphone_asset_flags(tmp_path)
+
+    assert hidden is None
+    assert "keine ZHIDDEN-Spalte" in caplog.text
+    assert "ZASSET-Spalten: ZDIRECTORY, ZFAVORITE, ZFILENAME" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_missing_status_columns_logs_available_schema(tmp_path, caplog):
+    (tmp_path / "PhotoData").mkdir()
+    with sqlite3.connect(tmp_path / "PhotoData" / "Photos.sqlite") as db:
+        db.execute("CREATE TABLE ZASSET (ZDIRECTORY TEXT, ZFILENAME TEXT)")
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    assert read_iphone_asset_flags(tmp_path) == (None, None)
+
+    assert "keine Statusspalten" in caplog.text
+    assert "vorhanden: ZDIRECTORY, ZFILENAME" in caplog.text
+    assert str(tmp_path) not in caplog.text
 
 
 def test_scan_and_loaded_sync_live_photo_favorite(phone, library, tmp_path):
@@ -207,6 +446,45 @@ def test_import_scan_blocks_when_hidden_status_is_unavailable(phone, library):
             ),
             threading.Event(),
         )
+
+
+def test_import_scan_shows_corrupt_database_error(phone, library):
+    photo_data = phone / "PhotoData"
+    photo_data.mkdir()
+    (photo_data / "Photos.sqlite").write_bytes(b"not a database")
+    device = Device("corrupt-hidden-phone", state=READY, mountpoint=str(phone), fake=False)
+
+    with pytest.raises(RuntimeError) as error:
+        ImportView._scan(
+            SimpleNamespace(
+                device=device,
+                win=SimpleNamespace(library=library, metacache=None),
+            ),
+            threading.Event(),
+        )
+
+    assert "Status ausgeblendeter iPhone-Objekte ist nicht lesbar" in str(error.value)
+    assert "file is not a database" in str(error.value)
+
+
+def test_partial_scan_warning_points_to_diagnostic_log(monkeypatch):
+    shown = []
+    monkeypatch.setattr(
+        import_view_module,
+        "alert",
+        lambda parent, heading, body: shown.append((parent, heading, body)),
+    )
+    view = SimpleNamespace(
+        win=SimpleNamespace(
+            app=SimpleNamespace(diagnostics_path="/tmp/diagnostics.log")
+        )
+    )
+
+    ImportView._show_partial_scan_warning(view, 2)
+
+    assert shown[0][1] == "Scan unvollständig"
+    assert "2 Datei- oder Verzeichniszugriffen" in shown[0][2]
+    assert "/tmp/diagnostics.log" in shown[0][2]
 
 
 def test_hidden_items_are_included_in_bulk_import_and_selection(phone):

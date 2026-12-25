@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Grüne Miniaturen untersuchen – iPhone Fotos</title>
+  <style>
+    :root {
+      font: 16px/1.55 system-ui, sans-serif;
+      color: #20232a;
+      background: #f3f5f8;
+    }
+    body {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header, main section {
+      background: #fff;
+      border: 1px solid #dfe3e8;
+      border-radius: 12px;
+      padding: 1.25rem 1.5rem;
+      margin-bottom: 1rem;
+    }
+    header {
+      border-top: 6px solid #5765d9;
+    }
+    h1, h2 {
+      line-height: 1.2;
+    }
+    h1 {
+      margin: 0 0 .4rem;
+      font-size: 1.8rem;
+    }
+    h2 {
+      margin: 0 0 .75rem;
+      font-size: 1.25rem;
+    }
+    .subtle, .note {
+      color: #4c5563;
+    }
+    pre {
+      overflow-x: auto;
+      padding: .8rem 1rem;
+      border-radius: 8px;
+      background: #171a22;
+      color: #f4f6fb;
+      white-space: pre;
+    }
+    code {
+      font-family: ui-monospace, monospace;
+    }
+    .copy-row {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: .5rem;
+    }
+    button {
+      border: 0;
+      border-radius: 6px;
+      padding: .55rem .9rem;
+      background: #5765d9;
+      color: #fff;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:focus-visible {
+      outline: 3px solid #aab2ff;
+      outline-offset: 2px;
+    }
+    .note {
+      padding: .75rem 1rem;
+      border-left: 4px solid #d79a20;
+      background: #fff8e7;
+      border-radius: 4px;
+    }
+    @media print {
+      :root { background: #fff; }
+      body { max-width: none; padding: 0; }
+      header, main section { break-inside: avoid; box-shadow: none; }
+      .copy-row { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Grüne Miniaturen untersuchen</h1>
+    <p class="subtle">Linux Mint und Ubuntu · iPhone Fotos 1.0.26.post7</p>
+    <p>Mit dieser Prüfung lässt sich feststellen, ob die grüne Fläche bereits
+      in der gespeicherten Miniaturdatei steckt oder erst beim Anzeigen in der App entsteht.</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>1. Vorbereitung</h2>
+      <ol>
+        <li>Lass das iPhone angeschlossen und warte, bis die betroffene grüne Miniatur
+          in der App sichtbar ist.</li>
+        <li>Notiere den exakten Originaldateinamen, zum Beispiel
+          <code>IMG_4599.HEIC</code>. Schreibweise und Dateiendung müssen stimmen.</li>
+        <li>Öffne ein Terminal. Ersetze im Skript unten den Beispielnamen durch
+          den notierten Dateinamen.</li>
+      </ol>
+      <p class="note">Das Skript liest nur den Dateipfad und Dateistatus. Es ändert
+        weder das iPhone noch die Mediathek.</p>
+    </section>
+
+    <section>
+      <h2>2. Cache-Datei finden</h2>
+      <pre><code id="python-script">python3 - &lt;&lt;'PY'
+import hashlib
+import os
+from pathlib import Path
+
+filename = "IMG_4599.HEIC"  # durch den exakten Originaldateinamen ersetzen
+mount = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/ios-photos-{os.getuid()}")) / "ios-photos"
+cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "ios-photos" / "thumbs"
+matches = list(mount.rglob(filename))
+
+if not matches:
+    print(f"Datei nicht gefunden: {filename}")
+    print(f"Durchsuchter iPhone-Mount: {mount}")
+
+for source in matches:
+    stat = source.stat()
+    key = f"{source}|360|{stat.st_mtime:.9f}|{stat.st_size}|thumbnail-v11".encode()
+    digest = hashlib.sha1(key).hexdigest()
+    thumbnail = cache / "360" / digest[:2] / f"{digest}.jpg"
+    status = "vorhanden" if thumbnail.exists() else "nicht im Cache"
+    print(f"Original:  {source}")
+    print(f"Miniatur:  {thumbnail} ({status})")
+PY</code></pre>
+      <div class="copy-row">
+        <button type="button" onclick="copyCode('python-script', this)">Code kopieren</button>
+      </div>
+      <p>Das Skript gibt den Pfad zur lokalen JPEG-Miniatur aus. Wenn mehrere
+        Originale denselben Namen haben, werden mehrere Pfade angezeigt.</p>
+    </section>
+
+    <section>
+      <h2>3. Miniatur separat öffnen</h2>
+      <p>Kopiere einen ausgegebenen Miniaturpfad und setze ihn in diesen Befehl ein:</p>
+      <pre><code id="open-command">xdg-open '/pfad/zur/ausgegebenen/miniatur.jpg'</code></pre>
+      <div class="copy-row">
+        <button type="button" onclick="copyCode('open-command', this)">Befehl kopieren</button>
+      </div>
+      <p>Führe den Befehl im Terminal aus. Die Datei öffnet sich im normalen
+        Bildbetrachter.</p>
+    </section>
+
+    <section>
+      <h2>Ergebnis verstehen</h2>
+      <ul>
+        <li><strong>Die Miniatur ist auch im Bildbetrachter grün:</strong>
+          Der Fehler steckt in der gespeicherten Vorschau oder entstand beim Erzeugen.</li>
+        <li><strong>Die Miniatur sieht im Bildbetrachter normal aus:</strong>
+          Der Fehler entsteht wahrscheinlich erst beim Anzeigen in der App.</li>
+        <li><strong>„Nicht im Cache“:</strong> Die Miniatur wurde noch nicht gespeichert
+          oder der Originaldateiname passt nicht exakt.</li>
+      </ul>
+      <p>Die Cache-Dateien liegen normalerweise unter
+        <code>~/.cache/ios-photos/thumbs</code>. Sie sind lokale, neu erzeugbare
+        Miniaturen; die Originalbilder auf dem iPhone werden nicht verändert.</p>
+    </section>
+  </main>
+
+  <script>
+    function copyCode(id, button) {
+      const text = document.getElementById(id).textContent;
+      const field = document.createElement("textarea");
+      field.value = text;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.appendChild(field);
+      field.select();
+      let copied = false;
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      } finally {
+        field.remove();
+      }
+      const label = button.textContent;
+      button.textContent = copied ? "Kopiert" : "Code markieren und Strg+C drücken";
+      setTimeout(() => { button.textContent = label; }, 1500);
+    }
+  </script>
+</body>
+</html>

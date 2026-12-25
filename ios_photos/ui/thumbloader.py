@@ -2,6 +2,7 @@
 
 import heapq
 import itertools
+import logging
 import os
 import threading
 import time
@@ -18,6 +19,8 @@ from ..media.thumbnails import (
     get_thumbnail,
     is_ifuse_path,
 )
+
+log = logging.getLogger(__name__)
 
 MEM_ITEMS = 400
 VISIBLE = 0
@@ -357,8 +360,11 @@ class ThumbLoader:
                 error = e
                 if attempt < 2:
                     time.sleep(0.25 * (attempt + 1))
-        if path is None and error is not None:
-            print(f"Vorschau fehlgeschlagen für {os.path.basename(f.path)}: {error}")
+                else:
+                    log.exception(
+                        "Vorschau fehlgeschlagen für %s",
+                        os.path.basename(f.path),
+                    )
         GLib.idle_add(self._deliver, job, tex, path, error)
 
     def _deliver(self, job, tex, path=None, error=None):
@@ -410,8 +416,11 @@ def load_preview(cache_root, f, callback):
         try:
             path = get_thumbnail(str(cache_root), f.path, PREVIEW_SIZE, f.mtime, f.size)
             tex = Gdk.Texture.new_from_filename(path)
-        except Exception as e:  # noqa: BLE001
-            print(f"Große Vorschau fehlgeschlagen: {e}")
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "Große Vorschau fehlgeschlagen für %s",
+                os.path.basename(f.path),
+            )
         GLib.idle_add(callback, f, tex)
 
     threading.Thread(target=work, daemon=True).start()

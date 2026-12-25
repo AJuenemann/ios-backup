@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from pathlib import Path
 import errno
+import logging
 import threading
 
 import pytest
@@ -124,6 +125,17 @@ def test_ready_mount_is_rechecked_instead_of_trusted_unchanged(monkeypatch):
     DeviceMonitor(lambda devices: None)._advance(dev)
     assert calls == ["phone"]
     assert dev.state == READY
+
+
+def test_device_discovery_error_is_logged_once(monkeypatch, caplog):
+    monkeypatch.setattr(device_monitor, "_run", lambda *args, **kwargs: (1, "access denied"))
+    monkeypatch.setattr(device_monitor, "_last_discovery_error", None)
+    caplog.set_level(logging.WARNING, logger=device_monitor.__name__)
+
+    assert device_monitor.list_udids() == []
+    assert device_monitor.list_udids() == []
+
+    assert caplog.text.count("iPhone-Geräteerkennung fehlgeschlagen") == 1
 
 
 def test_mount_replaces_unreadable_existing_connection(monkeypatch):

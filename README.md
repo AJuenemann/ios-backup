@@ -13,8 +13,8 @@ Moderne Import-App für iPhone-Fotos und -Videos unter Linux, angelehnt an den I
   - laufender Fortschritt + **Importieren stoppen**
 - Mediathek mit Modi **Jahre / Monate / Tage / Alle Fotos**
 - Bereiche für **Videos**, **Live Photos**, **RAW**, **Bildschirmfotos**, **Importe**, Alben
-- Bereich **Ausgeblendet** für bereits lokal ausgeblendete Objekte; kein automatischer
-  Abgleich des iPhone-Ausblendestatus
+- Bereich **Ausgeblendet** für lokal ausgeblendete Objekte; der iPhone-Ausblendestatus
+  wird beim Geräteimport gelesen
 - Vorschau-Dialog für Fotos, Live Photos und Videos
 - Hintergrundmodus („Beim Anschließen öffnen“) wie „Fotos öffnen“ auf macOS
 - Wartung:
@@ -36,6 +36,10 @@ Das Skript prüft zuerst die Systemvoraussetzungen. Mit `--check` lässt sich
 die Prüfung separat ausführen. Für unterstützte Distributionen kann
 `bash install.sh --install-deps` fehlende Systempakete nach Bestätigung durch
 `sudo` installieren; ohne diese Option verändert das Skript keine Systempakete.
+`--check` prüft nur installierte Software. Kopplung, USB-Berechtigung, ifuse-Mount
+und Lesbarkeit der iPhone-Fotosdatenbank werden erst beim Gerätezugriff geprüft.
+Die verwendeten Versionen von Pillow, PyAV und pillow-heif sowie Vorschaufehler
+werden im Diagnoseprotokoll festgehalten.
 
 Paketnamen für die Laufzeitvoraussetzungen:
 
@@ -160,11 +164,12 @@ Wurde eine Datei nach dem Einlesen auf dem iPhone gelöscht, wird sie beim Impor
 als **„nicht mehr auf dem Gerät“** übersprungen – ohne den übrigen Import
 abzubrechen – und die Ansicht aktualisiert sich anschließend.
 
-Auch der iPhone-Ausblendestatus wird nicht mehr automatisch ermittelt.
-Neu importierte zugängliche Dateien können deshalb in der normalen Übersicht
-erscheinen, selbst wenn sie auf dem iPhone ausgeblendet sind. Bereits lokal
-gespeicherte Ausblendungen bleiben erhalten. Frühere experimentelle Löschflags
-werden ignoriert; keine lokalen Originale oder Alben werden entfernt.
+Der iPhone-Ausblendestatus wird beim Geräteimport automatisch gelesen. Ist
+`PhotoData/Photos.sqlite` nicht lesbar oder fehlt die `ZHIDDEN`-Spalte, wird
+der Import zum Schutz vor einem unbeabsichtigten Import ausgeblendeter Objekte
+gestoppt. Bereits lokal gespeicherte Ausblendungen bleiben erhalten. Frühere
+experimentelle Löschflags werden ignoriert; keine lokalen Originale oder Alben
+werden entfernt.
 
 ### Fotos und Videos entfernen
 
@@ -277,9 +282,9 @@ Bei Updates dieselbe Datei mit dem höheren Paketstand erneut installieren:
 sudo apt install ./ios-photos_<Version>_<Architektur>.deb
 ```
 
-### Installation und Fehlerdiagnose unter Linux Mint 22.3
+### Installation und Fehlerdiagnose unter Linux Mint 27 / 22.3
 
-Das neue Paket auf Linux Mint 22.3 installieren und fehlende Systempakete setzen:
+Die App unter Linux Mint 27 oder 22.3 installieren und fehlende Systempakete setzen:
 
 ```bash
 bash install.sh --install-deps
@@ -292,34 +297,18 @@ bash install.sh --check
 ios-photos
 ```
 
-Den zweiten Befehl im Terminal starten lassen, damit Abstürze, Python-Traces,
-GTK-/libadwaita-Meldungen und Geräteeigenschaften sichtbar werden. Bei einem
-Fehler alles aus dem Terminal einschließlich des Befehls und der letzten
-Ausgabenzeilen dokumentieren.
+Ein Einlesefehler erzeugt automatisch ein Diagnoseprotokoll unter
+`~/.local/state/ios-photos/diagnostics.log`. Der genaue Pfad wird auf der
+Fehlerseite angezeigt. Sende diese eine Datei; Terminalbefehle sind dafür
+nicht nötig. Das Protokoll enthält App-, System-, SQLite- und iPhone-Versionen
+sowie die SQLite-Fehlerursache und Datenbankspalten, aber keine Fotos,
+Dateinamen, Gerätenamen oder UDID.
 
-Zusätzlich lässt sich die Ausgabe in eine Datei umleiten:
-
-```bash
-bash install.sh --check
-ios-photos 2>&1 | tee ios-photos.log
-```
-
-Die erzeugte Datei `ios-photos.log` zusammen mit einem Screenshot der Anzeige
-bereitstellen. `ios-photos.log` kann ebenfalls über den Dateimanager im Terminalordner
-gefunden werden. Bei einem leeren oder weißen Hauptbereich außerdem bestätigen,
-ob die Fensterschaltflächen oben rechts sichtbar sind und ob ein iPhone
-angeschlossen oder ein Mediathekordner bereits mit Fotos gefüllt ist.
-
-Nach Updates zu iPhone-Zugriff oder Gerätemount die App vollständig beenden
-und neu starten. Bei einem weiterhin defekten FUSE-Mount vor dem erneuten
-Import prüfen:
+Nur wenn die App gar nicht startet, kann sie aus dem Terminal gestartet werden:
 
 ```bash
 ios-photos 2>&1 | tee ios-photos.log
 ```
-
-Ein Eintrag zur Re-Mount- oder DCIM-Prüfung wie `ifuse`, `EIO`, `ENOTCONN`
-oder `Verbindung fehlgeschlagen` gehört in die Fehlerausgabe.
 
 ### Nur die installierte App aktualisieren
 

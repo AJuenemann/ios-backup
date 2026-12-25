@@ -13,6 +13,7 @@ from ios_photos.library import legacy
 from ios_photos.library.db import Library
 from ios_photos.library.importer import run_import
 from ios_photos.library.relocate import RelocateError, relocate
+from ios_photos.media import scanner
 from ios_photos.media.metadata import apply_metadata
 from ios_photos.media.scanner import Asset, build_assets, scan_dcim, scan_tree, SourceFile
 from ios_photos.media.thumbnails import get_thumbnail
@@ -54,6 +55,41 @@ def test_scan_and_metadata(phone):
     assert by["IMG_0001.JPG"].date == datetime(2024, 5, 1, 10, 0, 0)
     assert by["IMG_0003.MOV"].kind == "video"
     assert scan_dcim(str(phone / "nope")) is None
+
+
+def test_scan_tree_reports_unreadable_files_and_directories(tmp_path, monkeypatch, caplog):
+    import errno
+    import logging
+
+    root = tmp_path / "DCIM"
+    root.mkdir()
+    (root / "IMG_0001.JPG").write_bytes(b"ok")
+    denied_file = root / "IMG_0002.JPG"
+    denied_file.write_bytes(b"denied")
+    original_stat = scanner.os.stat
+
+    def denied_stat(path, *args, **kwargs):
+        if os.fspath(path) == str(denied_file):
+            raise PermissionError(errno.EACCES, "Permission denied", str(denied_file))
+        return original_stat(path, *args, **kwargs)
+
+    def fake_walk(path, onerror=None):
+        if onerror:
+            onerror(PermissionError(errno.EIO, "I/O error", str(root / "locked")))
+        yield str(root), [], ["IMG_0001.JPG", "IMG_0002.JPG"]
+
+    monkeypatch.setattr(scanner.os, "stat", denied_stat)
+    monkeypatch.setattr(scanner.os, "walk", fake_walk)
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    result = scanner.scan_tree(str(root))
+
+    assert len(result) == 1
+    assert result.scan_errors == 2
+    assert "Unvollständiger Scan" in caplog.text
+    assert "IMG_0002.JPG" in caplog.text
+    assert "locked" in caplog.text
+    assert str(root) not in caplog.text
 
 
 def _import(library, phone, **kw):

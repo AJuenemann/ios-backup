@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>iPhone Fotos installieren – Linux Mint / Ubuntu</title>
+  <style>
+    :root {
+      font: 16px/1.55 system-ui, sans-serif;
+      color: #20232a;
+      background: #f3f5f8;
+    }
+    body {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header, main section {
+      background: #fff;
+      border: 1px solid #dfe3e8;
+      border-radius: 12px;
+      padding: 1.25rem 1.5rem;
+      margin-bottom: 1rem;
+    }
+    header {
+      border-top: 6px solid #5765d9;
+    }
+    h1, h2 {
+      line-height: 1.2;
+    }
+    h1 {
+      margin: 0 0 .4rem;
+      font-size: 1.8rem;
+    }
+    h2 {
+      margin: 0 0 .75rem;
+      font-size: 1.25rem;
+    }
+    .subtle, .note {
+      color: #4c5563;
+    }
+    .step {
+      display: grid;
+      grid-template-columns: 2rem 1fr;
+      gap: .75rem;
+      margin: 1rem 0;
+    }
+    .number {
+      display: grid;
+      place-items: center;
+      width: 2rem;
+      height: 2rem;
+      border-radius: 50%;
+      background: #5765d9;
+      color: #fff;
+      font-weight: 700;
+    }
+    .step p {
+      margin: .15rem 0 .5rem;
+    }
+    pre {
+      overflow-x: auto;
+      padding: .8rem 1rem;
+      border-radius: 8px;
+      background: #171a22;
+      color: #f4f6fb;
+    }
+    code {
+      font-family: ui-monospace, monospace;
+    }
+    .note {
+      padding: .75rem 1rem;
+      border-left: 4px solid #d79a20;
+      background: #fff8e7;
+      border-radius: 4px;
+    }
+    @media print {
+      :root { background: #fff; }
+      body { max-width: none; padding: 0; }
+      header, main section { break-inside: avoid; box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>iPhone Fotos installieren</h1>
+    <p class="subtle">Linux Mint 27, Linux Mint 22.3 und Ubuntu 24.04 oder neuer · Version 1.0.26.post7</p>
+    <p>Diese Anleitung installiert die App über das Debian-Paket. Sie funktioniert
+      ohne zusätzliche Dokumenten- oder Installationsprogramme.</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>Voraussetzungen</h2>
+      <ul>
+        <li>Ein Debian-/Ubuntu-basiertes 64-Bit-System (Architektur <code>amd64</code>).</li>
+        <li>Eine Internetverbindung während der Installation.</li>
+        <li>Das Paket <code>ios-photos_1.0.26.post7_amd64.deb</code>, separat heruntergeladen
+          oder per USB übertragen.</li>
+      </ul>
+      <p class="note">Das Paket installiert die App und ihre Systemabhängigkeiten.
+        Die Mediathek und Einstellungen eines anderen Rechners werden nicht mitkopiert.</p>
+    </section>
+
+    <section>
+      <h2>Installation</h2>
+      <p class="note">Aktualisierst du eine bereits installierte Version, beende
+        die App vorher vollständig über <strong>Menü&nbsp;→ Beenden</strong>
+        oder <strong>Strg+Q</strong>. Das Schließen des Fensters kann den
+        Hintergrundmonitor weiterlaufen lassen. Ist die App bereits im
+        Hintergrund, melde dich ab und wieder an oder starte den Rechner neu.
+        Sonst kann das Anwendungsmenü den Start an den alten Prozess weiterleiten,
+        der noch den alten Programmcode verwendet.</p>
+      <div class="step">
+        <span class="number">1</span>
+        <div>
+          <p>Speichere das <code>.deb</code>-Paket, zum Beispiel im Ordner
+            <code>Downloads</code>. Öffne dort ein Terminal.</p>
+          <pre><code>cd ~/Downloads</code></pre>
+        </div>
+      </div>
+
+      <div class="step">
+        <span class="number">2</span>
+        <div>
+          <p>Prüfe, dass der Rechner die passende Architektur verwendet:</p>
+          <pre><code>dpkg --print-architecture</code></pre>
+          <p>Die Ausgabe muss <code>amd64</code> lauten.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <span class="number">3</span>
+        <div>
+          <p>Installiere das Paket. APT installiert dabei auch die benötigten
+            Systemkomponenten:</p>
+          <pre><code>sudo apt update
+sudo apt install ./ios-photos_1.0.26.post7_amd64.deb</code></pre>
+          <p>Gib dein Linux-Passwort ein und bestätige die Installation, falls
+            danach gefragt wird. Während der Einrichtung werden außerdem die
+            benötigten Python-Komponenten geladen.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <span class="number">4</span>
+        <div>
+          <p>Prüfe die installierte Paketversion:</p>
+          <pre><code>dpkg-query -W -f='${Version}\n' ios-photos</code></pre>
+          <p>Für dieses Paket muss <code>1.0.26.post7</code> ausgegeben werden.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <span class="number">5</span>
+        <div>
+          <p>Starte <strong>iPhone Fotos</strong> über das Anwendungsmenü oder
+            mit diesem Terminalbefehl. Das Terminal muss
+            <code>iPhone Fotos 1.0.26.post7</code> ausgeben:</p>
+          <pre><code>ios-photos</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>iPhone verbinden</h2>
+      <ol>
+        <li>Entsperre das iPhone und verbinde es mit einem USB-Kabel.</li>
+        <li>Tippe auf dem iPhone auf <strong>„Diesem Computer vertrauen“</strong>
+          und gib bei Bedarf den Gerätecode ein.</li>
+        <li>Wähle das iPhone in der Seitenleiste der App aus. Falls es nicht
+          erscheint, entsperre es und wähle im App-Menü <strong>Neu einlesen</strong>.</li>
+      </ol>
+      <p>Die erfolgreiche Paketinstallation bestätigt noch nicht, dass das iPhone
+        gekoppelt und seine Fotosdatenbank lesbar ist. Diese Zugriffe prüft die App
+        erst, wenn ein Gerät verbunden wird.</p>
+    </section>
+
+    <section>
+      <h2>Wenn die Installation oder der Start fehlschlägt</h2>
+      <ul>
+        <li>Prüfe mit <code>dpkg-query -W -f='${Version}\n' ios-photos</code>,
+          welche Paketversion installiert ist.</li>
+        <li>Bei einem Einlesefehler erstellt die App automatisch ein
+          Diagnoseprotokoll unter
+          <code>~/.local/state/ios-photos/diagnostics.log</code>. Der genaue
+          Pfad wird auf der Fehlerseite angezeigt. Sende diese eine Datei;
+          Terminalbefehle sind dafür nicht nötig.</li>
+        <li>Das Protokoll enthält App-, System- und SQLite-Versionen sowie den
+          Fehler und das Schema der iPhone-Datenbank, aber keine Fotos,
+          Dateinamen, Gerätenamen oder UDID.</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

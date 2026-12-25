@@ -2,12 +2,16 @@
 
 import os
 import errno
+import logging
 import shutil
 import subprocess
 import threading
 from dataclasses import dataclass, replace
 
 from ..config import runtime_dir
+
+log = logging.getLogger(__name__)
+_last_discovery_error = None
 
 POLL_SECONDS = 2.0
 
@@ -50,9 +54,17 @@ def tools_available():
 
 
 def list_udids():
+    global _last_discovery_error
     code, out = _run(["idevice_id", "-l"], timeout=10)
     if code != 0:
+        error = out or f"Exit-Code {code}"
+        if error != _last_discovery_error:
+            log.warning("iPhone-Geräteerkennung fehlgeschlagen: %s", error)
+        _last_discovery_error = error
         return []
+    if _last_discovery_error is not None:
+        log.info("iPhone-Geräteerkennung funktioniert wieder")
+        _last_discovery_error = None
     return [line.strip() for line in out.splitlines() if line.strip() and " " not in line.strip()]
 
 
@@ -136,11 +148,12 @@ def mount(udid):
     os.makedirs(mp, exist_ok=True)
     code, out = _run(["ifuse", mp, "-u", udid], timeout=30)
     if code != 0 or not is_mounted(mp):
+        reason = out or "ifuse konnte das iPhone nicht einhängen"
         try:
             os.rmdir(mp)
         except OSError:
             pass
-        return None, out or "ifuse fehlgeschlagen"
+        return None, reason
     return mp, ""
 
 
@@ -225,6 +238,8 @@ class DeviceMonitor:
             try:
                 changed |= self._advance(dev)
             except OSError as e:
+                if dev.state != ERROR or dev.message != str(e):
+                    log.error("iPhone-Zugriff fehlgeschlagen: %s", e)
                 dev.state, dev.message = ERROR, str(e)
                 changed = True
         if changed:
@@ -235,6 +250,8 @@ class DeviceMonitor:
         if dev.state != READY:
             state, msg = pair_state(dev.udid)
             if state != READY:
+                if (state, msg) != (dev.state, dev.message):
+                    log.warning("iPhone-Kopplung nicht bereit (%s): %s", state, msg)
                 dev.state, dev.message = state, msg
                 return before != (dev.state, dev.name, dev.message)
         state, msg = lock_state(dev.udid)
@@ -250,13 +267,20 @@ class DeviceMonitor:
             if not mp:
                 locked = any(word in err.lower() for word in ("passwordprotected", "password protected",
                                                               "passcode", "locked"))
-                dev.state, dev.message = (LOCKED if locked else ERROR), err
+                state = LOCKED if locked else ERROR
+                if (state, err) != (dev.state, dev.message):
+                    log.error("ifuse-Mount fehlgeschlagen (%s): %s", state, err)
+                dev.state, dev.message = state, err
                 return before != (dev.state, dev.name, dev.message)
             dev.mountpoint = mp
             if os.path.isdir(os.path.join(dev.mountpoint, "DCIM")):
                 dev.state, dev.message = READY, ""
+                if before[0] != READY:
+                    log.info("iPhone-Zugriff bereit: Kopplung, ifuse-Mount und DCIM sind erreichbar")
             else:
                 dev.state, dev.message = LOCKED, ""
+                if before[0] != LOCKED:
+                    log.warning("iPhone ist gemountet, aber DCIM ist nicht erreichbar")
         else:
             dev.state, dev.message = state, msg
         return before != (dev.state, dev.name, dev.message)
