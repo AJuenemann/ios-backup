@@ -185,6 +185,38 @@ def test_reads_iphone_flags_with_duplicate_schema_table_read_only(tmp_path, capl
     assert database.read_bytes() == before
 
 
+def test_reads_iphone_flags_with_orphan_index_read_only(tmp_path, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO ZASSET VALUES "
+            "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0),"
+            "('DCIM/100APPLE', 'IMG_0002.JPG', 0, 1)"
+        )
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute(
+            "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql) "
+            "VALUES ('index', '61', 'ZASSET', 61, NULL)"
+        )
+        db.execute("PRAGMA writable_schema=OFF")
+    before = database.read_bytes()
+    caplog.set_level(logging.INFO, logger="ios_photos.media.scanner")
+
+    favorites, hidden = read_iphone_asset_flags(tmp_path)
+
+    assert favorites == {"100apple/img_0002.jpg"}
+    assert hidden == {"100apple/img_0001.jpg"}
+    assert "verwaisten Index" in caplog.text
+    assert "iPhone-SQLite-Struktur" in caplog.text
+    assert database.read_bytes() == before
+
+
 def test_reads_iphone_flags_from_wal_snapshot_read_only(tmp_path):
     photo_data = tmp_path / "PhotoData"
     photo_data.mkdir()
@@ -288,7 +320,49 @@ def test_does_not_accept_corrupt_iphone_asset_table(tmp_path, caplog):
     assert read_iphone_asset_flags(tmp_path) == (None, None)
 
     assert "database disk image is malformed" in caplog.text
+    assert "SQLite-Diagnose Photos.sqlite:" in caplog.text
+    assert "SQLite-Diagnose Schema:" in caplog.text
+    assert "SQLite-Diagnose integrity_check" in caplog.text
+    assert "IMG_" not in caplog.text
+    assert str(tmp_path) not in caplog.text
     assert database.read_bytes() == before
+
+
+def test_orphan_index_does_not_mask_corrupt_iphone_asset_table(tmp_path, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO ZASSET VALUES (?, ?, ?, ?)",
+            (
+                ("DCIM/100APPLE", f"IMG_{index:04}.JPG", int(index == 0), 0)
+                for index in range(1000)
+            ),
+        )
+        rootpage = db.execute(
+            "SELECT rootpage FROM sqlite_schema WHERE name='ZASSET'"
+        ).fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute(
+            "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql) "
+            "VALUES ('index', '61', 'ZASSET', 61, NULL)"
+        )
+        db.execute("PRAGMA writable_schema=OFF")
+    with database.open("r+b") as db_file:
+        db_file.seek((rootpage - 1) * page_size)
+        db_file.write(b"\x00")
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    assert read_iphone_asset_flags(tmp_path) == (None, None)
+
+    assert "verwaisten Index" in caplog.text
+    assert "database disk image is malformed" in caplog.text
 
 
 def test_rejects_database_changed_during_local_copy(tmp_path, monkeypatch, caplog):

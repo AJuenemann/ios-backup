@@ -301,7 +301,9 @@ Ein Einlesefehler erzeugt automatisch ein Diagnoseprotokoll unter
 `~/.local/state/ios-photos/diagnostics.log`. Der genaue Pfad wird auf der
 Fehlerseite angezeigt. Sende diese eine Datei; Terminalbefehle sind dafür
 nicht nötig. Das Protokoll enthält App-, System-, SQLite- und iPhone-Versionen
-sowie die SQLite-Fehlerursache und Datenbankspalten, aber keine Fotos,
+sowie die SQLite-Fehlerursache, Datenbankspalten und einen Schema-Fingerabdruck.
+Bei Datenbankfehlern enthält es außerdem Dateigrößen, SHA-256-Prüfsummen und
+das Ergebnis der Integritätsprüfung, aber keine Datenbankeinträge, Fotos,
 Dateinamen, Gerätenamen oder UDID.
 
 Nur wenn die App gar nicht startet, kann sie aus dem Terminal gestartet werden:
