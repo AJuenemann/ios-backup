@@ -150,7 +150,38 @@ def test_reads_iphone_flags_with_duplicate_schema_index_read_only(tmp_path, capl
 
     assert favorites == {"100apple/img_0002.jpg"}
     assert hidden == {"100apple/img_0001.jpg"}
-    assert "doppelten Schema-Index" in caplog.text
+    assert "doppelten Schemaeintrag" in caplog.text
+    assert database.read_bytes() == before
+
+
+def test_reads_iphone_flags_with_duplicate_schema_table_read_only(tmp_path, caplog):
+    photo_data = tmp_path / "PhotoData"
+    photo_data.mkdir()
+    database = photo_data / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO ZASSET VALUES "
+            "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0)"
+        )
+        db.execute("CREATE TABLE ZOTHER (ID INTEGER)")
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute(
+            "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql) "
+            "VALUES ('table', 'ZOTHER', 'ZOTHER', 0, 'CREATE TABLE ZOTHER (ID INTEGER)')"
+        )
+        db.execute("PRAGMA writable_schema=OFF")
+    before = database.read_bytes()
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    favorites, hidden = read_iphone_asset_flags(tmp_path)
+
+    assert favorites == set()
+    assert hidden == {"100apple/img_0001.jpg"}
+    assert "doppelten Schemaeintrag" in caplog.text
     assert database.read_bytes() == before
 
 

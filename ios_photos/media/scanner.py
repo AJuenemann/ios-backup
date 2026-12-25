@@ -64,9 +64,9 @@ def _read_iphone_asset_rows_with_fallback(db):
     try:
         return _read_iphone_asset_rows(db)
     except sqlite3.DatabaseError as exc:
-        if _is_duplicate_index_schema_error(exc):
+        if _is_duplicate_schema_object_error(exc):
             log.warning(
-                "SQLite meldet einen doppelten Schema-Index; "
+                "SQLite meldet einen doppelten Schemaeintrag; "
                 "lese das Schema read-only tolerant: %s",
                 exc,
             )
@@ -111,11 +111,11 @@ def _copy_iphone_database_files(database, snapshot):
         )
 
 
-def _is_duplicate_index_schema_error(exc):
+def _is_duplicate_schema_object_error(exc):
     message = str(exc)
     return (
         message.startswith("malformed database schema (")
-        and ") - index " in message
+        and (") - index " in message or ") - table " in message)
         and message.endswith(" already exists")
     )
 
