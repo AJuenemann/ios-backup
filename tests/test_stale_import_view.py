@@ -24,7 +24,7 @@ def _view(device, library, **overrides):
         _loaded=lambda assets, quiet=False: None,
         _update_buttons=lambda: None,
     )
-    view._scan = lambda cancel, ps=None, pm=None: ImportView._scan(view, cancel, ps, pm)
+    view._scan = lambda cancel, ps=None: ImportView._scan(view, cancel, ps)
     for key, value in overrides.items():
         setattr(view, key, value)
     return view
@@ -178,7 +178,7 @@ def test_quiet_refresh_result_is_discarded_during_import():
 def test_start_import_cancels_running_refresh(phone, library, monkeypatch):
     old_event = threading.Event()
     view = SimpleNamespace(
-        importing=False, win=SimpleNamespace(library=library),
+        importing=False, loading=False, win=SimpleNamespace(library=library),
         device=Device("u1", state=READY, mountpoint=str(phone), fake=True),
         cancel_load=old_event, cancel_import=None,
         stop_btn=SimpleNamespace(set_sensitive=lambda v: None),

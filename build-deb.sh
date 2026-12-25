@@ -107,6 +107,5 @@ mkdir -p "${DIST_DIR}"
 PACKAGE="${DIST_DIR}/ios-photos_${VERSION}_${ARCH}.deb"
 dpkg-deb --build --root-owner-group "${PACKAGE_ROOT}" "${PACKAGE}" >/dev/null
 cp "${ROOT}/INSTALLATION.html" "${DIST_DIR}/INSTALLATION_${VERSION}.html"
-cp "${ROOT}/DIAGNOSE-MINIATUREN.html" "${DIST_DIR}/DIAGNOSE-MINIATUREN_${VERSION}.html"
 
 echo "DEB-Paket erstellt: ${PACKAGE}"

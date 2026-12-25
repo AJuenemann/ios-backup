@@ -1,5 +1,6 @@
 """Import-Ansicht für ein angeschlossenes iPhone – nach dem Vorbild von Apple Fotos."""
 
+from copy import copy
 import logging
 import threading
 import time
@@ -52,6 +53,9 @@ class ImportView(Adw.NavigationPage):
         self._refreshing = False
         self._loaded_at = 0.0
         self._preview_status_id = 0
+        self._metadata_loading = False
+        self._metadata_progress = None
+        self._metadata_error = False
 
         self.toolbar = Adw.ToolbarView()
         self.set_child(self.toolbar)
@@ -211,6 +215,9 @@ class ImportView(Adw.NavigationPage):
             self._preview_snapshot = ()
             self.cancel_load.set()
             self.loading = False
+            self._metadata_loading = False
+            self._metadata_progress = None
+            self._metadata_error = False
             self.assets = None
             self.grid.set_sections([])
             if self.cancel_import and device.state != LOCKED:
@@ -283,7 +290,7 @@ class ImportView(Adw.NavigationPage):
         if self.device.state == READY:
             self.load()
 
-    def _scan(self, cancel, progress_scan=None, progress_meta=None):
+    def _scan(self, cancel, progress_scan=None):
         assets = scan_dcim(self.device.mountpoint, progress=progress_scan, cancel=cancel)
         if assets is None:
             return None
@@ -322,8 +329,6 @@ class ImportView(Adw.NavigationPage):
                 }
                 paths.discard(None)
                 asset.extra["hidden"] = bool(paths & hidden)
-        need = [a for a in assets if a.date is None]
-        apply_metadata(need, progress=progress_meta, cancel=cancel, cache=self.win.metacache)
         return result
 
     def load(self):
@@ -335,6 +340,9 @@ class ImportView(Adw.NavigationPage):
         self.cancel_load = threading.Event()
         self.loading_page.set_title("Fotos und Videos werden gelesen …")
         self.loading_page.set_description("")
+        self._metadata_loading = False
+        self._metadata_progress = None
+        self._metadata_error = False
         self.stack.set_visible_child_name("loading")
         self._update_buttons()
         cancel = self.cancel_load
@@ -342,11 +350,7 @@ class ImportView(Adw.NavigationPage):
         def progress_scan(n):
             idle(self.loading_page.set_description, f"{fmt_int(n)} Dateien gefunden")
 
-        def progress_meta(done, total):
-            idle(self.loading_page.set_description,
-                 f"Aufnahmedaten werden gelesen: {fmt_int(done)} von {fmt_int(total)}")
-
-        run_in_thread(lambda: self._scan(cancel, progress_scan, progress_meta),
+        run_in_thread(lambda: self._scan(cancel, progress_scan),
                       lambda assets: not cancel.is_set() and self._loaded(assets),
                       lambda err: not cancel.is_set() and self._load_failed(err))
 
@@ -375,6 +379,9 @@ class ImportView(Adw.NavigationPage):
         if self.device.state != READY or (quiet and self.importing):
             return
         self.loading = False
+        self._metadata_loading = False
+        self._metadata_progress = None
+        self._metadata_error = False
         if assets is None:
             self.win.loader.cancel_owner(self._preview_owner)
             self._preview_snapshot = ()
@@ -407,14 +414,76 @@ class ImportView(Adw.NavigationPage):
         library = getattr(self.win, "library", None)
         if favorite_updates and library is not None:
             library.sync_favorites(favorite_updates)
+        metadata_assets = [asset for asset in self.assets if asset.date is None]
+        self._metadata_loading = bool(metadata_assets)
+        self.loading = self._metadata_loading
         self._preview_snapshot = self.win.loader.schedule(
-            (asset.display for asset in assets), self._preview_owner
+            (asset.display for asset in self.assets), self._preview_owner
         )
         self._loaded_at = time.monotonic()
         self._show_content(scroll=None if quiet else "top", quiet=quiet)
         if self._scan_errors and not quiet:
             self._show_partial_scan_warning(self._scan_errors)
         self._start_preview_status()
+        if metadata_assets:
+            self._start_metadata_load(self.assets, metadata_assets, self.cancel_load)
+
+    def _start_metadata_load(self, assets, metadata_assets, cancel):
+        self._metadata_loading = True
+        self._metadata_progress = None
+
+        def progress(done, total):
+            idle(self._set_metadata_progress, assets, cancel, done, total)
+
+        def work():
+            # Stage metadata off-thread; only publish the fields after completion.
+            staged = [copy(asset) for asset in metadata_assets]
+            apply_metadata(
+                staged,
+                progress=progress,
+                cancel=cancel,
+                cache=self.win.metacache,
+            )
+            return [
+                (asset, metadata.date, metadata.duration, metadata.width, metadata.height)
+                for asset, metadata in zip(metadata_assets, staged)
+            ]
+
+        def done(results):
+            if cancel.is_set() or self.device.state != READY or self.assets is not assets:
+                return
+            for asset, date, duration, width, height in results:
+                asset.date = date
+                asset.duration = duration
+                asset.width = width
+                asset.height = height
+            self._metadata_loading = False
+            self._metadata_progress = None
+            self.loading = False
+            self.rebuild()
+            self._update_preview_status()
+
+        def failed(error):
+            if cancel.is_set() or self.device.state != READY or self.assets is not assets:
+                return
+            log.error(
+                "Aufnahmedaten konnten nicht vervollständigt werden (%s)",
+                type(error).__name__,
+            )
+            self._metadata_loading = False
+            self._metadata_progress = None
+            self._metadata_error = True
+            self.loading = False
+            self.rebuild()
+            self._update_preview_status()
+
+        run_in_thread(work, done, failed)
+
+    def _set_metadata_progress(self, assets, cancel, done, total):
+        if cancel.is_set() or self.assets is not assets or not self._metadata_loading:
+            return
+        self._metadata_progress = (done, total)
+        self._update_preview_status()
 
     def _show_partial_scan_warning(self, count):
         body = (
@@ -430,6 +499,9 @@ class ImportView(Adw.NavigationPage):
 
     def _load_failed(self, err):
         self.loading = False
+        self._metadata_loading = False
+        self._metadata_progress = None
+        self._metadata_error = False
         self._log_scan_failure(err)
         diagnostics_path = getattr(
             getattr(self.win, "app", None), "diagnostics_path", None
@@ -459,7 +531,9 @@ class ImportView(Adw.NavigationPage):
             self.preview_status_revealer.set_reveal_child(False)
             self._preview_status_id = 0
             return False
-        if not self._preview_snapshot:
+        metadata_loading = getattr(self, "_metadata_loading", False)
+        metadata_error = getattr(self, "_metadata_error", False)
+        if not self._preview_snapshot and not metadata_loading and not metadata_error:
             self.preview_status_revealer.set_reveal_child(False)
             return True
         progress = self.win.loader.progress(self._preview_snapshot)
@@ -473,25 +547,33 @@ class ImportView(Adw.NavigationPage):
             else "Fehlgeschlagene Vorschauen anzeigen"
         )
         self.preview_failures_button.set_visible(bool(failed) or self._showing_failed)
+        status = []
         if pending:
-            self.preview_status_label.set_label(
+            status.append(
                 f"Vorschauen: {fmt_int(progress['succeeded'])}/"
                 f"{fmt_int(progress['total'])} erstellt · {fmt_int(pending)} offen"
             )
-            self.preview_spinner.set_visible(True)
-            self.preview_status_revealer.set_reveal_child(True)
         elif failed:
-            self.preview_status_label.set_label(
+            status.append(
                 f"{fmt_int(progress['succeeded'])}/{fmt_int(progress['total'])} erstellt"
             )
-            self.preview_spinner.set_visible(False)
-            self.preview_status_revealer.set_reveal_child(True)
-        else:
-            self.preview_status_label.set_label(
+        elif self._preview_snapshot:
+            status.append(
                 f"Alle {fmt_int(progress['total'])} Vorschauen erstellt"
             )
-            self.preview_spinner.set_visible(False)
-            self.preview_status_revealer.set_reveal_child(True)
+        if metadata_loading:
+            if self._metadata_progress is None:
+                status.append("Aufnahmedaten werden gelesen")
+            else:
+                done, total = self._metadata_progress
+                status.append(
+                    f"Aufnahmedaten: {fmt_int(done)} von {fmt_int(total)}"
+                )
+        elif metadata_error:
+            status.append("Aufnahmedaten unvollständig; Sortierung nach Dateidatum")
+        self.preview_status_label.set_label(" · ".join(status))
+        self.preview_spinner.set_visible(bool(pending or metadata_loading))
+        self.preview_status_revealer.set_reveal_child(True)
         return True
 
     def _failed_assets(self):
@@ -682,7 +764,8 @@ class ImportView(Adw.NavigationPage):
             self.start_import(new)
 
     def start_import(self, assets):
-        if self.importing or self.win.library is None or self.device.state != READY:
+        if (self.importing or self.loading or self.win.library is None
+                or self.device.state != READY):
             return
         self.importing = True
         # Laufenden Hintergrund-Refresh abbrechen, damit er den Import-Stand nicht überschreibt.

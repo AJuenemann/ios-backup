@@ -73,7 +73,7 @@ def test_import_scan_schedules_all_assets_for_background_loading():
     from ios_photos.ui.import_view import ImportView
 
     files = [SimpleNamespace(path=f"/phone/{i}.jpg") for i in range(3)]
-    assets = [SimpleNamespace(display=file) for file in files]
+    assets = [SimpleNamespace(display=file, date=object()) for file in files]
     scheduled = []
 
     def schedule(items, owner):
@@ -96,6 +96,151 @@ def test_import_scan_schedules_all_assets_for_background_loading():
 
     assert scheduled == [(tuple(files), "device:phone")]
     assert view._preview_snapshot == tuple(file.path for file in files)
+
+
+def test_import_grid_and_previews_start_before_metadata_finishes(monkeypatch):
+    from datetime import datetime
+
+    from ios_photos.device.monitor import READY
+    from ios_photos.ui import import_view as import_view_module
+    from ios_photos.ui.import_view import ImportView
+
+    file = SimpleNamespace(path="/phone/photo.jpg")
+    asset = SimpleNamespace(
+        display=file,
+        primary=file,
+        files=[file],
+        date=None,
+        duration=None,
+        width=None,
+        height=None,
+        kind="photo",
+        key="photo",
+        status="new",
+        extra={},
+    )
+    events = []
+    work_item = {}
+    scheduled = []
+
+    def schedule(files, owner):
+        scheduled.append((tuple(files), owner))
+        return ("photo",)
+
+    def run_in_thread(work, on_done, on_error=None):
+        events.append("metadata")
+        work_item.update(work=work, on_done=on_done, on_error=on_error)
+
+    date = datetime(2020, 1, 2)
+
+    def apply_metadata(assets, **_kwargs):
+        assert assets[0] is not asset
+        assets[0].date = date
+
+    monkeypatch.setattr(import_view_module, "run_in_thread", run_in_thread)
+    monkeypatch.setattr(import_view_module, "apply_metadata", apply_metadata)
+    view = SimpleNamespace(
+        assets=None,
+        loading=True,
+        importing=False,
+        device=SimpleNamespace(state=READY, udid="phone"),
+        win=SimpleNamespace(
+            loader=SimpleNamespace(schedule=schedule),
+            library=None,
+            metacache=None,
+        ),
+        cancel_load=threading.Event(),
+        _preview_owner="device:phone",
+        _show_content=lambda **_kwargs: events.append("grid"),
+        _start_preview_status=lambda: events.append("preview-status"),
+        rebuild=lambda: events.append("regroup"),
+        _update_preview_status=lambda: None,
+    )
+    view._start_metadata_load = lambda assets, metadata_assets, cancel: (
+        ImportView._start_metadata_load(view, assets, metadata_assets, cancel)
+    )
+
+    ImportView._loaded(view, [asset])
+
+    assert events == ["grid", "preview-status", "metadata"]
+    assert scheduled == [((file,), "device:phone")]
+    assert view.loading is True
+    assert asset.date is None
+
+    result = work_item["work"]()
+    assert asset.date is None
+    work_item["on_done"](result)
+
+    assert asset.date == date
+    assert view.loading is False
+    assert events[-1] == "regroup"
+
+
+def test_cancelled_metadata_result_cannot_update_scan_assets(monkeypatch):
+    from datetime import datetime
+
+    from ios_photos.device.monitor import READY
+    from ios_photos.ui import import_view as import_view_module
+    from ios_photos.ui.import_view import ImportView
+
+    file = SimpleNamespace(path="/phone/photo.jpg")
+    asset = SimpleNamespace(
+        primary=file,
+        files=[file],
+        date=None,
+        duration=None,
+        width=None,
+        height=None,
+        kind="photo",
+    )
+    cancel = threading.Event()
+    pending = {}
+    device = SimpleNamespace(state=READY)
+    view = SimpleNamespace(
+        assets=[asset],
+        device=device,
+        cancel_load=cancel,
+        win=SimpleNamespace(metacache=None),
+        _metadata_loading=True,
+        rebuild=lambda: pytest.fail("stale metadata must not rebuild the grid"),
+        _update_preview_status=lambda: pytest.fail("stale metadata must not update status"),
+    )
+
+    monkeypatch.setattr(
+        import_view_module,
+        "apply_metadata",
+        lambda assets, **_kwargs: setattr(assets[0], "date", datetime(2020, 1, 2)),
+    )
+    monkeypatch.setattr(
+        import_view_module,
+        "run_in_thread",
+        lambda work, done, failed: pending.update(
+            result=work(), on_done=done, on_error=failed
+        ),
+    )
+
+    ImportView._start_metadata_load(view, [asset], [asset], cancel)
+    cancel.set()
+    device.state = "disconnected"
+    pending["on_done"](pending["result"])
+
+    assert asset.date is None
+
+
+def test_import_waits_for_metadata_completion():
+    from ios_photos.device.monitor import READY
+    from ios_photos.ui.import_view import ImportView
+
+    view = SimpleNamespace(
+        importing=False,
+        loading=True,
+        win=SimpleNamespace(library=object()),
+        device=SimpleNamespace(state=READY),
+    )
+
+    ImportView.start_import(view, [])
+
+    assert view.importing is False
 
 
 def test_background_previews_skip_texture_decode_until_requested(tmp_path, monkeypatch):
@@ -230,6 +375,9 @@ def test_preview_status_counts_queue_once_and_shows_failures(tmp_path):
         assets=[SimpleNamespace(display=file)],
         _preview_snapshot=snapshot,
         _showing_failed=False,
+        _metadata_loading=False,
+        _metadata_progress=None,
+        _metadata_error=False,
         device=SimpleNamespace(state=READY),
         win=SimpleNamespace(loader=loader),
         preview_status_label=label,
@@ -241,6 +389,13 @@ def test_preview_status_counts_queue_once_and_shows_failures(tmp_path):
     assert ImportView._update_preview_status(view)
     assert label.text == "Vorschauen: 0/1 erstellt · 1 offen"
     assert revealer.visible
+    view._metadata_loading = True
+    view._metadata_progress = (7, 10)
+    assert ImportView._update_preview_status(view)
+    assert label.text == (
+        "Vorschauen: 0/1 erstellt · 1 offen · Aufnahmedaten: 7 von 10"
+    )
+    view._metadata_loading = False
 
     loader._deliver(_take_job(loader), None)
     assert ImportView._update_preview_status(view)

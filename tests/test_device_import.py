@@ -514,6 +514,8 @@ def test_scan_and_loaded_sync_live_photo_favorite(phone, library, tmp_path):
         ),
         threading.Event(),
     )
+    for asset in scanned:
+        asset.date = asset.sort_date
     live = next(asset for asset in scanned if asset.kind == "live")
     assert live.extra["favorite"] is True
     assert live.extra["favorite_source"] == "iphone"
@@ -576,6 +578,25 @@ def test_import_scan_marks_hidden_live_photo(phone, library):
     assert live.extra["hidden"] is True
     assert other.extra["hidden"] is False
     assert scanned.device_hidden == {"100apple/img_0001.mov"}
+
+
+def test_import_scan_returns_without_waiting_for_metadata(phone, library, monkeypatch):
+    device = Device("metadata-phone", state=READY, mountpoint=str(phone), fake=True)
+
+    def metadata_must_be_deferred(*_args, **_kwargs):
+        pytest.fail("metadata extraction must run after the grid is shown")
+
+    monkeypatch.setattr(import_view_module, "apply_metadata", metadata_must_be_deferred)
+    scanned = ImportView._scan(
+        SimpleNamespace(
+            device=device,
+            win=SimpleNamespace(library=library, metacache=None),
+        ),
+        threading.Event(),
+    )
+
+    assert scanned
+    assert all(asset.date is None for asset in scanned)
 
 
 def test_import_scan_blocks_when_hidden_status_is_unavailable(phone, library):
