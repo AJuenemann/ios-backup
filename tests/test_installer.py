@@ -89,6 +89,12 @@ def test_app_title_places_version_in_a_separate_label():
     assert version.get_label() == f"Version {app_version()}"
 
 
+def test_user_installer_rewrites_absolute_desktop_launchers():
+    installer = (ROOT / "install.sh").read_text()
+
+    assert "s|^Exec=/usr/bin/ios-photos|Exec=${BIN_DIR}/ios-photos|" in installer
+
+
 def test_deb_postinst_removes_old_local_install():
     script = (ROOT / "build-deb.sh").read_text()
 

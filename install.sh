@@ -164,7 +164,8 @@ chmod +x "${BIN_DIR}/ios-photos"
 echo "→ Installiere Desktop-Dateien und Icons"
 # Absoluter Pfad: ~/.local/bin fehlt oft im PATH der GNOME-Sitzung, sonst wird der Eintrag ignoriert
 for f in io.github.ajuenemann.IosPhotos.desktop io.github.ajuenemann.IosPhotos.Monitor.desktop; do
-  sed "s|^Exec=ios-photos|Exec=${BIN_DIR}/ios-photos|" "${ROOT}/ios_photos/data/${f}" > "${APP_DIR}/${f}"
+  sed "s|^Exec=/usr/bin/ios-photos|Exec=${BIN_DIR}/ios-photos|; s|^Exec=ios-photos|Exec=${BIN_DIR}/ios-photos|" \
+    "${ROOT}/ios_photos/data/${f}" > "${APP_DIR}/${f}"
 done
 cp "${ROOT}/ios_photos/data/icons/hicolor/scalable/apps/io.github.ajuenemann.IosPhotos-rosette.svg" \
   "${ICON_DIR}/scalable/apps/"
