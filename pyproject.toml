@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ios-photos"
-version = "1.0.26.post12"
+version = "1.0.26.post13"
 description = "iPhone-Fotos und -Videos komfortabel importieren – nach dem Vorbild von Apple Fotos"
 requires-python = ">=3.11"
 dependencies = ["pillow==12.1.1", "pillow-heif==1.8.1", "av==19.0.2"]

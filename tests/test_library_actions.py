@@ -179,6 +179,48 @@ def test_closing_preview_preserves_grid_selection(monkeypatch):
     assert calls == ["refresh", ("scroll", preview_asset), "focus"]
 
 
+def test_library_view_retries_failed_thumbnails_before_rebuilding():
+    retries, rebuilt = [], []
+    view = SimpleNamespace(
+        assets=[SimpleNamespace(display="photo")],
+        win=SimpleNamespace(loader=SimpleNamespace(
+            retry_failed=lambda files: retries.append(list(files)) or 1,
+        )),
+        rebuild=lambda: rebuilt.append(True),
+    )
+
+    library_view.LibraryView.retry_failed_thumbnails(view)
+
+    assert retries == [["photo"]]
+    assert rebuilt == [True]
+
+
+def test_library_reload_clears_failed_thumbnails_before_rebuilding(monkeypatch):
+    asset = SimpleNamespace(display="photo")
+    calls = []
+    view = SimpleNamespace(
+        win=SimpleNamespace(
+            library=SimpleNamespace(query=lambda **_kwargs: [asset]),
+            loader=SimpleNamespace(
+                retry_failed=lambda files: calls.append(("retry", list(files))),
+            ),
+        ),
+        album_id=None,
+        _loaded_once=False,
+        query={},
+        source_id="library",
+        assets=[],
+        _focus_import=None,
+        stack=SimpleNamespace(set_visible_child_name=lambda _name: None),
+        rebuild=lambda **_kwargs: calls.append(("rebuild", None)),
+    )
+    monkeypatch.setattr(library_view, "run_in_thread", lambda work, done: done(work()))
+
+    library_view.LibraryView.reload(view, scroll=None)
+
+    assert calls == [("retry", ["photo"]), ("rebuild", None)]
+
+
 def test_trash_dialog_receives_file_progress_and_cancel_event(monkeypatch):
     confirmations, updates, messages = [], [], []
     expected_cancel = threading.Event()

@@ -220,6 +220,7 @@ class LibraryView(Adw.NavigationPage):
 
         def done(res):
             self.assets, self.import_list = res
+            self.win.loader.retry_failed(asset.display for asset in self.assets)
             self._loaded_once = True
             self.rebuild(scroll=scroll if self._focus_import is None else None)
             if self._focus_import is not None:
@@ -354,6 +355,10 @@ class LibraryView(Adw.NavigationPage):
 
     def set_zoom(self, size):
         self.grid.set_zoom(size)
+
+    def retry_failed_thumbnails(self):
+        if self.win.loader.retry_failed(asset.display for asset in self.assets):
+            self.rebuild()
 
     def set_banner(self, title=None, button=None, callback=None):
         if title:

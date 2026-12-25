@@ -72,7 +72,7 @@ def test_app_version_is_visible_and_central():
 
     assert "def app_version()" in config
     assert "APP_NAME} {app_version()}" in app or 'f"{APP_NAME} {app_version()}"' in app
-    assert "app_version()" in window
+    assert 'title=APP_NAME, subtitle=f"Version {app_version()}"' in window
 
 
 def test_deb_postinst_removes_old_local_install():

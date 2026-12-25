@@ -59,7 +59,7 @@ class SidebarRow(Gtk.ListBoxRow):
 
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title=f"{APP_NAME} · Version {app_version()}",
+        super().__init__(application=app, title=APP_NAME,
                          default_width=1280, default_height=820)
         self.set_decorated(True)
         self.app = app
@@ -89,7 +89,7 @@ class MainWindow(Adw.ApplicationWindow):
         side_tv = Adw.ToolbarView()
         side_header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
         side_header.set_title_widget(
-            Adw.WindowTitle(title=f"{APP_NAME} · Version {app_version()}"))
+            Adw.WindowTitle(title=APP_NAME, subtitle=f"Version {app_version()}"))
         menu = Gio.Menu()
         menu.append("Neues Album …", "win.new-album")
         sec = Gio.Menu()
@@ -417,6 +417,8 @@ class MainWindow(Adw.ApplicationWindow):
         if view is not None:
             self.split.set_content(view)
             self.split.set_show_content(True)
+            if isinstance(view, LibraryView):
+                view.retry_failed_thumbnails()
             if row_id.startswith("device:") and view.assets is not None:
                 view.refresh()
 

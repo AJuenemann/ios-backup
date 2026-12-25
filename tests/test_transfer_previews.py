@@ -47,6 +47,23 @@ def test_thumbnail_loader_reports_pending_queue(tmp_path):
     loader.stop()
 
 
+def test_retry_failed_thumbnails_clears_only_requested_failures(tmp_path):
+    loader = ThumbLoader(tmp_path, workers=0)
+    failed = SimpleNamespace(path="failed.jpg", ftype="photo")
+    unrelated = SimpleNamespace(path="unrelated.jpg", ftype="photo")
+    loader.schedule([failed, unrelated], "device")
+    first, second = (_take_job(loader), _take_job(loader))
+    loader._deliver(first, None, error=OSError("Datei nicht lesbar"))
+    loader._deliver(second, None, error=OSError("Datei nicht lesbar"))
+
+    assert loader.retry_failed([failed]) == 1
+    assert loader.failure_reason(failed) is None
+    assert loader.failure_reason(unrelated) == "Datei nicht lesbar"
+    loader.request(failed, lambda _texture: None)
+    assert _take_job(loader).file is failed
+    loader.stop()
+
+
 def test_scan_reuses_cached_previews_without_queuing_decode(tmp_path):
     from ios_photos.media.thumbnails import cache_path
 

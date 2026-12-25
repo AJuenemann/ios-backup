@@ -115,6 +115,15 @@ class ThumbLoader:
         with self._cond:
             return tuple(key[0] for key in snapshot if key in self._failed)
 
+    def retry_failed(self, files):
+        keys = self.snapshot(files)
+        with self._cond:
+            failed = [key for key in keys if key in self._failed]
+            for key in failed:
+                self._failed.pop(key)
+                self._failure_errors.pop(key, None)
+            return len(failed)
+
     def failure_reason(self, file):
         key = self.key_for(file)
         with self._cond:
