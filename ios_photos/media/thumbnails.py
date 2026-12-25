@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover
 
 try:
     import pillow_heif
-    pillow_heif.register_heif_opener()
+    pillow_heif.register_heif_opener(decode_threads=1)
 except ImportError:  # pragma: no cover
     pillow_heif = None
 
@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 
 THUMB_SIZE = 360
 PREVIEW_SIZE = 2048
-THUMBNAIL_VERSION = 11
+THUMBNAIL_VERSION = 12
 _IFUSE_ROOT = os.path.abspath(runtime_dir()) + os.sep
 _SOURCE_DECODE_LOCK = threading.Lock()
 

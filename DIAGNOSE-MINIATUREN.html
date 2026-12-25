@@ -86,7 +86,7 @@
 <body>
   <header>
     <h1>Grüne Miniaturen untersuchen</h1>
-    <p class="subtle">Linux Mint und Ubuntu · iPhone Fotos 1.0.26.post11</p>
+    <p class="subtle">Linux Mint und Ubuntu · iPhone Fotos 1.0.26.post12</p>
     <p>Mit dieser Prüfung lässt sich feststellen, ob die grüne Fläche bereits
       in der gespeicherten Miniaturdatei steckt oder erst beim Anzeigen in der App entsteht.</p>
   </header>
@@ -124,7 +124,7 @@ if not matches:
 
 for source in matches:
     stat = source.stat()
-    key = f"{source}|360|{stat.st_mtime:.9f}|{stat.st_size}|thumbnail-v11".encode()
+    key = f"{source}|360|{stat.st_mtime:.9f}|{stat.st_size}|thumbnail-v12".encode()
     digest = hashlib.sha1(key).hexdigest()
     thumbnail = cache / "360" / digest[:2] / f"{digest}.jpg"
     status = "vorhanden" if thumbnail.exists() else "nicht im Cache"

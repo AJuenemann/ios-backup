@@ -286,6 +286,28 @@ def test_heic_does_not_use_embedded_preview(tmp_path, monkeypatch):
     assert image.size == (200, 120)
 
 
+def test_heic_decode_uses_single_libheif_thread(tmp_path, monkeypatch):
+    from PIL import Image
+    from pillow_heif import as_plugin
+    from ios_photos.media import thumbnails
+
+    source = tmp_path / "sample.heic"
+    Image.new("RGB", (200, 120), (20, 40, 80)).save(source, format="HEIF")
+    assert thumbnails.pillow_heif is not None
+    original_load_file = as_plugin._pillow_heif.load_file
+    decode_threads = []
+
+    def track_load_file(*args, **kwargs):
+        decode_threads.append(args[1])
+        return original_load_file(*args, **kwargs)
+
+    monkeypatch.setattr(as_plugin._pillow_heif, "load_file", track_load_file)
+    with Image.open(source) as image:
+        image.load()
+
+    assert decode_threads == [1]
+
+
 @pytest.mark.parametrize("extension,format", [(".jpg", "JPEG"), (".heic", "HEIF")])
 def test_photo_decoder_opens_source_directly_without_buffering(tmp_path, monkeypatch, extension, format):
     from PIL import Image
