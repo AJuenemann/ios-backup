@@ -28,8 +28,8 @@ def test_configure_diagnostics_creates_a_single_log(tmp_path, monkeypatch):
         assert "SQLite=" in contents
         assert "Systempakete: ifuse=test" in contents
         assert "Bilddecoder: Pillow=Pillow-test PyAV=av-test pillow-heif=pillow-heif-test" in contents
-        assert "FileNotFoundError" in contents
-        assert "errno=2" in contents
+        assert "OperationalError" in contents
+        assert "unable to open database file" in contents
         assert str(tmp_path) not in contents
     finally:
         for handler in logger.handlers[:]:

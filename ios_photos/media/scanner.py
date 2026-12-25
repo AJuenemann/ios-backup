@@ -10,13 +10,11 @@ import hashlib
 import logging
 import os
 import re
-import shutil
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 PHOTO_EXT = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp"}
 RAW_EXT = {".dng", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2"}
@@ -90,33 +88,15 @@ def _read_iphone_asset_rows_with_fallback(db):
             raise
         log.warning(
             "SQLite meldet eine beschädigte Datenbankseite; "
-            "lese ZASSET ohne Sekundärindizes: %s",
+            "lese ZASSET mit tolerantem Schema und ohne Sekundärindizes: %s",
             exc,
         )
+        db.execute("PRAGMA writable_schema=ON")
         return _read_iphone_asset_rows(db, not_indexed=True)
 
 
 def _is_malformed_database_image(exc):
     return str(exc) == "database disk image is malformed"
-
-
-def _file_signature(path):
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_size, stat.st_mtime_ns
-
-
-def _file_digest(path):
-    try:
-        with path.open("rb") as source:
-            size = source.seek(0, os.SEEK_END)
-            source.seek(0)
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-    except FileNotFoundError:
-        return None
-    return size, digest
 
 
 def _database_structure(db):
@@ -136,52 +116,16 @@ def _database_structure(db):
     return len(schema), digest.hexdigest(), asset_columns
 
 
-def _log_snapshot_diagnostics(database, snapshot):
-    files = (
-        ("Photos.sqlite", database, snapshot),
-        ("Photos.sqlite-wal", Path(f"{database}-wal"), Path(f"{snapshot}-wal")),
-    )
-    for label, source, local_copy in files:
-        try:
-            source_digest = _file_digest(source)
-            copy_digest = _file_digest(local_copy)
-        except OSError as exc:
-            reason = exc.strerror or type(exc).__name__
-            log.warning(
-                "SQLite-Diagnose %s: SHA-256-Prüfung fehlgeschlagen "
-                "(%s, errno=%s): %s",
-                label,
-                type(exc).__name__,
-                exc.errno,
-                reason,
-            )
-            continue
-        source_status = source_digest or "fehlt"
-        copy_status = copy_digest or "fehlt"
-        identical = (
-            "beide_fehlend"
-            if source_digest is None and copy_digest is None
-            else source_digest == copy_digest
-        )
-        log.warning(
-            "SQLite-Diagnose %s: Quelle=%s Snapshot=%s identisch=%s",
-            label,
-            source_status,
-            copy_status,
-            identical,
-        )
-
-    snapshot_uri = snapshot.as_uri() + "?mode=ro"
+def _log_database_diagnostics(db):
     try:
-        with closing(sqlite3.connect(snapshot_uri, uri=True)) as db:
-            db.execute("PRAGMA writable_schema=ON")
-            object_count, digest, asset_columns = _database_structure(db)
-            log.warning(
-                "SQLite-Diagnose Schema: Objekte=%s SHA-256=%s ZASSET-Spalten=%s",
-                object_count,
-                digest,
-                asset_columns,
-            )
+        db.execute("PRAGMA writable_schema=ON")
+        object_count, digest, asset_columns = _database_structure(db)
+        log.warning(
+            "SQLite-Diagnose Schema: Objekte=%s SHA-256=%s ZASSET-Spalten=%s",
+            object_count,
+            digest,
+            asset_columns,
+        )
     except sqlite3.Error as exc:
         log.warning(
             "SQLite-Diagnose Schema-Prüfung fehlgeschlagen (%s): %s",
@@ -190,30 +134,16 @@ def _log_snapshot_diagnostics(database, snapshot):
         )
 
     try:
-        with closing(sqlite3.connect(snapshot_uri, uri=True)) as db:
-            db.execute("PRAGMA writable_schema=ON")
-            results = db.execute("PRAGMA integrity_check").fetchmany(6)
+        results = db.execute("PRAGMA integrity_check('ZASSET')").fetchmany(6)
         summary = " | ".join(str(row[0]) for row in results[:5]) or "(keine Ausgabe)"
         if len(results) > 5:
             summary += " | weitere Fehler ausgelassen"
-        log.warning("SQLite-Diagnose integrity_check: %s", summary)
+        log.warning("SQLite-Diagnose ZASSET integrity_check: %s", summary)
     except sqlite3.Error as exc:
         log.warning(
-            "SQLite-Diagnose integrity_check fehlgeschlagen (%s): %s",
+            "SQLite-Diagnose ZASSET integrity_check fehlgeschlagen (%s): %s",
             type(exc).__name__,
             exc,
-        )
-
-
-def _copy_iphone_database_files(database, snapshot):
-    wal = Path(f"{database}-wal")
-    before = (_file_signature(database), _file_signature(wal))
-    shutil.copyfile(database, snapshot)
-    if before[1] is not None:
-        shutil.copyfile(wal, Path(f"{snapshot}-wal"))
-    if before != (_file_signature(database), _file_signature(wal)):
-        raise sqlite3.DatabaseError(
-            "iPhone-Fotosdatenbank änderte sich während des lokalen Kopierens"
         )
 
 
@@ -238,24 +168,21 @@ def read_iphone_asset_flags(mountpoint, *, require_hidden=False):
     """Liest Favoriten- und Ausgeblendet-Pfade read-only aus der Fotos-Datenbank."""
     database = Path(mountpoint) / "PhotoData" / "Photos.sqlite"
     try:
-        with TemporaryDirectory(prefix="ios-photos-") as temporary_directory:
-            snapshot = Path(temporary_directory) / "Photos.sqlite"
+        database_uri = database.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(database_uri, uri=True)) as db:
+            db.execute("BEGIN")
             try:
-                _copy_iphone_database_files(database, snapshot)
-                log.info("SQLite-Dateien lokal kopiert")
-                snapshot_uri = snapshot.as_uri() + "?mode=ro"
-                with closing(sqlite3.connect(snapshot_uri, uri=True)) as db:
-                    columns, flags, rows = _read_iphone_asset_rows_with_fallback(db)
-                    object_count, digest, asset_columns = _database_structure(db)
-                    log.info(
-                        "iPhone-SQLite-Struktur: Objekte=%s Schema-SHA-256=%s "
-                        "ZASSET-Spalten=%s",
-                        object_count,
-                        digest,
-                        asset_columns,
-                    )
-            except (OSError, ValueError, sqlite3.Error):
-                _log_snapshot_diagnostics(database, snapshot)
+                columns, flags, rows = _read_iphone_asset_rows_with_fallback(db)
+                object_count, digest, asset_columns = _database_structure(db)
+                log.info(
+                    "iPhone-SQLite-Struktur: Objekte=%s Schema-SHA-256=%s "
+                    "ZASSET-Spalten=%s",
+                    object_count,
+                    digest,
+                    asset_columns,
+                )
+            except sqlite3.Error:
+                _log_database_diagnostics(db)
                 raise
     except (OSError, ValueError, sqlite3.Error) as exc:
         detail = (

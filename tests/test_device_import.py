@@ -93,7 +93,7 @@ def test_reads_iphone_hidden_flags_read_only(tmp_path):
     assert database.read_bytes() == before
 
 
-def test_reads_mounted_database_only_after_local_copy(tmp_path, monkeypatch):
+def test_reads_mounted_database_read_only_in_transaction(tmp_path, monkeypatch):
     photo_data = tmp_path / "PhotoData"
     photo_data.mkdir()
     database = photo_data / "Photos.sqlite"
@@ -108,12 +108,19 @@ def test_reads_mounted_database_only_after_local_copy(tmp_path, monkeypatch):
         )
     connect = sqlite3.connect
 
-    def local_only_connect(path, *args, **kwargs):
-        assert str(database) not in str(path)
+    def mounted_read_only_connect(path, *args, **kwargs):
+        assert database.name in str(path)
+        assert str(path).endswith("?mode=ro")
         return connect(path, *args, **kwargs)
 
-    monkeypatch.setattr(sqlite3, "connect", local_only_connect)
+    monkeypatch.setattr(sqlite3, "connect", mounted_read_only_connect)
+    read_rows = scanner._read_iphone_asset_rows_with_fallback
 
+    def require_transaction(db):
+        assert db.in_transaction
+        return read_rows(db)
+
+    monkeypatch.setattr(scanner, "_read_iphone_asset_rows_with_fallback", require_transaction)
     assert read_iphone_asset_flags(tmp_path) == (
         set(),
         {"100apple/img_0001.jpg"},
@@ -287,7 +294,7 @@ def test_reads_iphone_flags_when_secondary_index_is_corrupt(tmp_path, caplog):
 
     assert favorites == {"100apple/img_0001.jpg"}
     assert hidden == {"100apple/img_0000.jpg"}
-    assert "lese ZASSET ohne Sekundärindizes" in caplog.text
+    assert "lese ZASSET mit tolerantem Schema und ohne Sekundärindizes" in caplog.text
     assert database.read_bytes() == before
 
 
@@ -320,12 +327,36 @@ def test_does_not_accept_corrupt_iphone_asset_table(tmp_path, caplog):
     assert read_iphone_asset_flags(tmp_path) == (None, None)
 
     assert "database disk image is malformed" in caplog.text
-    assert "SQLite-Diagnose Photos.sqlite:" in caplog.text
     assert "SQLite-Diagnose Schema:" in caplog.text
-    assert "SQLite-Diagnose integrity_check" in caplog.text
+    assert "SQLite-Diagnose ZASSET integrity_check" in caplog.text
     assert "IMG_" not in caplog.text
     assert str(tmp_path) not in caplog.text
     assert database.read_bytes() == before
+
+
+def test_database_diagnostics_ignore_apple_only_fts_tokenizer(tmp_path, caplog):
+    database = tmp_path / "Photos.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE ZASSET "
+            "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
+        )
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute(
+            "INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) "
+            "VALUES ('table', 'ZCUSTOM', 'ZCUSTOM', 0, ?)",
+            (
+                "CREATE VIRTUAL TABLE ZCUSTOM USING fts5("
+                "TEXT, tokenize='_CoreDataTokenizer')",
+            ),
+        )
+    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+
+    with sqlite3.connect(database) as db:
+        scanner._log_database_diagnostics(db)
+
+    assert "SQLite-Diagnose ZASSET integrity_check: ok" in caplog.text
+    assert "no such tokenizer" not in caplog.text
 
 
 def test_orphan_index_does_not_mask_corrupt_iphone_asset_table(tmp_path, caplog):
@@ -365,34 +396,46 @@ def test_orphan_index_does_not_mask_corrupt_iphone_asset_table(tmp_path, caplog)
     assert "database disk image is malformed" in caplog.text
 
 
-def test_rejects_database_changed_during_local_copy(tmp_path, monkeypatch, caplog):
+def test_reads_iphone_flags_from_one_wal_snapshot(tmp_path, monkeypatch):
     photo_data = tmp_path / "PhotoData"
     photo_data.mkdir()
     database = photo_data / "Photos.sqlite"
-    with sqlite3.connect(database) as db:
-        db.execute(
+    writer = sqlite3.connect(database)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
             "CREATE TABLE ZASSET "
             "(ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER, ZFAVORITE INTEGER)"
         )
-        db.execute(
+        writer.execute(
             "INSERT INTO ZASSET VALUES "
             "('DCIM/100APPLE', 'IMG_0001.JPG', 1, 0)"
         )
-    original_copyfile = scanner.shutil.copyfile
+        writer.commit()
+        read_rows = scanner._read_iphone_asset_rows_with_fallback
 
-    def copy_then_change(source, destination):
-        result = original_copyfile(source, destination)
-        if Path(source) == database:
-            with database.open("ab") as db_file:
-                db_file.write(b"x")
-        return result
+        def write_after_schema_read(db):
+            assert db.in_transaction
+            db.execute("PRAGMA table_info(ZASSET)").fetchall()
+            writer.execute(
+                "INSERT INTO ZASSET VALUES "
+                "('DCIM/100APPLE', 'IMG_0002.JPG', 1, 0)"
+            )
+            writer.commit()
+            return read_rows(db)
 
-    monkeypatch.setattr(scanner.shutil, "copyfile", copy_then_change)
-    caplog.set_level(logging.WARNING, logger="ios_photos.media.scanner")
+        monkeypatch.setattr(
+            scanner, "_read_iphone_asset_rows_with_fallback", write_after_schema_read
+        )
 
-    assert read_iphone_asset_flags(tmp_path) == (None, None)
-
-    assert "änderte sich während des lokalen Kopierens" in caplog.text
+        assert read_iphone_asset_flags(tmp_path) == (
+            set(),
+            {"100apple/img_0001.jpg"},
+        )
+        assert writer.execute("SELECT COUNT(*) FROM ZASSET").fetchone()[0] == 2
+    finally:
+        writer.close()
 
 
 @pytest.mark.parametrize("database_state", ["missing", "corrupt", "incompatible"])
@@ -414,8 +457,8 @@ def test_unreadable_iphone_database_logs_cause_without_mount_path(tmp_path, capl
 
     assert read_iphone_asset_flags(tmp_path) == (None, None)
 
-    assert "FileNotFoundError" in caplog.text
-    assert "errno=2" in caplog.text
+    assert "OperationalError" in caplog.text
+    assert "unable to open database file" in caplog.text
     assert str(tmp_path) not in caplog.text
 
 
